@@ -3,14 +3,18 @@
 import base64
 import hashlib
 import json
+import mimetypes
 import os
 import re
+import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 
-from .api import ApiError, QQApi, PROD_API, SANDBOX_API
+from .api import ApiError, QQApi, PROD_API, SANDBOX_API, detect_file_type
 from .gateway import GatewayClient
 from .onboard import PairSession, load_credentials
 from .plugins import PluginManager
@@ -23,7 +27,42 @@ SETTINGS_PREFIX = "miyu-qbot."
 MAX_CHUNK = 1500
 MAX_DEDUP = 5000
 MAX_REPLY_SEQ = 5
+SHOWN_MAX_BYTES = 20 * 1024 * 1024
+LARGE_ATTACHMENT_LIMIT = 200 * 1024 * 1024
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+MEDIA_EXT = {
+    "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp",
+    "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/ogg": ".ogg", "audio/silk": ".silk",
+    "video/mp4": ".mp4", "video/quicktime": ".mov",
+}
+BLOB_CHUNK = 512 * 1024
+
+
+def safe_file_name(value, default="attachment"):
+    """Return a bare file name (no directories, no control chars, <= 200 bytes)."""
+    text = str(value or "").replace("\\", "/").split("/")[-1]
+    text = CONTROL_CHARS.sub("", text).strip().strip(".")
+    if not text:
+        text = default
+    if len(text.encode("utf-8")) > 200:
+        stem, ext = os.path.splitext(text)
+        ext = ext[:32]
+        budget = max(1, 200 - len(ext.encode("utf-8")))
+        stem = stem.encode("utf-8")[:budget].decode("utf-8", "ignore")
+        text = (stem or "file") + ext
+    return text
+
+
+def valid_media_type(value):
+    """Validate the core's media type rule (type/subtype, lowercase ASCII tokens)."""
+    text = str(value or "").strip().lower()
+    if not text or len(text) > 127 or "/" not in text:
+        return None
+    kind, sub = text.split("/", 1)
+    allowed = set("abcdefghijklmnopqrstuvwxyz0123456789!#$&^_.+-")
+    if not kind or not sub or any(ch not in allowed for ch in kind) or any(ch not in allowed for ch in sub):
+        return None
+    return text
 
 INTENTS_DEFAULT = 1107296259  # GUILDS | GUILD_MEMBERS | GROUP_AND_C2C_EVENT | PUBLIC_GUILD_MESSAGES
 
@@ -513,10 +552,17 @@ class Bridge:
                 "msg_id": msg_id, "seq": 1, "at": time.time(), "venue": venue,
                 "target": self._target(venue), "kind": kind, "to": [sender["id"]],
             }
-        body = self._venue_body(event, raw, sender, message)
+        attachments, attached_urls, notes = self._fetch_attachments(raw, event, session, msg_id)
+        message_text = text
+        if notes:
+            note = "（附件说明：{}）".format("；".join(notes))
+            message_text = (message_text + "\n" + note).strip() if message_text else note
+        if not message_text and not attachments:
+            message_text = "[{}]".format(event.lower())
+        body = self._venue_body(event, raw, sender, message, attached_urls)
         params = {
             "session": session,
-            "text": text or ("[{}]".format(event.lower())),
+            "text": message_text,
             "as": {
                 "external": sender["id"],
                 "role": sender.get("role", "member"),
@@ -524,6 +570,8 @@ class Bridge:
             },
             "venue": body,
         }
+        if attachments:
+            params["attachments"] = attachments
         try:
             self._core("session.send", params)
         except Exception as error:
@@ -549,7 +597,8 @@ class Bridge:
             else:
                 self.log("session.send failed for {}: {}".format(venue, error))
 
-    def _venue_body(self, event, raw, sender, message):
+    def _venue_body(self, event, raw, sender, message, attached_urls=None):
+        attached_urls = attached_urls or set()
         body = {"msg": platform_id(raw.get("id"), 128) or ""}
         name = clean_words(sender.get("name"), 64)
         if name:
@@ -575,13 +624,17 @@ class Bridge:
         media = []
         for item in raw.get("attachments") or []:
             content_type = str(item.get("content_type") or "")
-            kind = ("image" if content_type.startswith("image/") else
-                    "voice" if content_type.startswith("voice") or content_type == "voice" else
-                    "video" if content_type.startswith("video/") else "file")
-            media_id = platform_id(item.get("url") or item.get("filename"), 128)
+            lower = content_type.lower()
+            kind = ("image" if lower.startswith("image") else
+                    "voice" if lower.startswith(("voice", "audio")) else
+                    "video" if lower.startswith("video") else "file")
+            url = str(item.get("url") or "")
+            media_id = platform_id(url or item.get("filename"), 128)
             if not media_id:
                 continue
-            entry = {"kind": kind, "id": media_id, "shown": True}
+            entry = {"kind": kind, "id": media_id}
+            if url and url in attached_urls:
+                entry["shown"] = True
             file_name = clean_words(item.get("filename"), 200)
             if file_name:
                 entry["name"] = file_name
@@ -595,6 +648,239 @@ class Bridge:
         if media:
             body["media"] = media
         return body
+
+    # Incoming media (QQ message attachments -> Miyu blobs) ---------------
+
+    def _attachment_media_type(self, content_type, filename):
+        value = str(content_type or "").strip().lower()
+        guessed = valid_media_type(mimetypes.guess_type(str(filename or ""))[0])
+        if value in ("voice", "audio"):
+            return "audio/silk"
+        if value == "application/octet-stream" or value in ("", "file", "image", "video"):
+            return guessed or ("application/octet-stream" if value == "application/octet-stream" else None)
+        return valid_media_type(value) or guessed
+
+    def _attachment_name(self, filename, media_type):
+        name = safe_file_name(filename, default="")
+        if not name:
+            stem = ("image" if (media_type or "").startswith("image/")
+                    else "voice" if (media_type or "").startswith("audio/")
+                    else "video" if (media_type or "").startswith("video/") else "file")
+            name = stem + MEDIA_EXT.get(media_type or "", "")
+        return name
+
+    def _open_attachment(self, url):
+        """Open a QQ attachment URL (signed; falls back to bot auth on 401/403)."""
+        headers = {"User-Agent": "miyu-qbot/1.2.0"}
+        tried_auth = False
+        while True:
+            request = urllib.request.Request(url, headers=headers)
+            try:
+                return urllib.request.urlopen(request, timeout=30)
+            except urllib.error.HTTPError as error:
+                if error.code in (401, 403) and not tried_auth:
+                    tried_auth = True
+                    headers["Authorization"] = "QQBot " + self.api.token()
+                    continue
+                raise
+
+    def _download_attachment(self, url):
+        """Download a QQ attachment into memory (at most 20 MiB)."""
+        response = self._open_attachment(url)
+        try:
+            length = response.headers.get("Content-Length")
+            if length and int(length) > SHOWN_MAX_BYTES:
+                raise ValueError("attachment larger than 20 MiB")
+            data = response.read(SHOWN_MAX_BYTES + 1)
+            if len(data) > SHOWN_MAX_BYTES:
+                raise ValueError("attachment larger than 20 MiB")
+            return data
+        finally:
+            response.close()
+
+    def _download_attachment_to_file(self, url, dest):
+        """Stream a QQ attachment to a file (at most LARGE_ATTACHMENT_LIMIT)."""
+        response = self._open_attachment(url)
+        tmp = dest + ".part"
+        try:
+            length = response.headers.get("Content-Length")
+            if length and int(length) > LARGE_ATTACHMENT_LIMIT:
+                raise ValueError("attachment larger than 200 MiB")
+            total = 0
+            with open(tmp, "wb") as handle:
+                while True:
+                    chunk = response.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > LARGE_ATTACHMENT_LIMIT:
+                        raise ValueError("attachment larger than 200 MiB")
+                    handle.write(chunk)
+            os.replace(tmp, dest)
+        except Exception:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        finally:
+            response.close()
+
+    def _workspace_dir(self, session):
+        """Session workspace where the AI runs its tools (null when unknown)."""
+        safe_session = re.sub(r"[^A-Za-z0-9_.-]", "", str(session or ""))
+        if not safe_session:
+            return None
+        home = os.environ.get("MIYU_HOME")
+        if home:
+            return os.path.join(home, "root", "workspace", safe_session)
+        # Standalone/test fallback: never write into the real data root blindly.
+        return os.path.join(tempfile.gettempdir(), "miyu-qbot-workspace", safe_session)
+
+    def _save_incoming_file(self, session, msg_id, name, data=None, url=None):
+        """Save an oversized/failed attachment into the session workspace.
+
+        Returns the workspace-relative path (e.g. incoming/<msg>/<name>) or
+        None when it could not be saved.
+        """
+        workspace = self._workspace_dir(session)
+        if not workspace:
+            return None
+        folder_name = safe_file_name(msg_id, default="msg")[:64]
+        folder = os.path.join(workspace, "incoming", folder_name)
+        dest = os.path.join(folder, name)
+        try:
+            os.makedirs(folder, exist_ok=True)
+            if os.path.exists(dest):
+                stem, ext = os.path.splitext(name)
+                index = 2
+                while os.path.exists(dest):
+                    dest = os.path.join(folder, "{}-{}{}".format(stem, index, ext))
+                    index += 1
+            if url is not None:
+                self._download_attachment_to_file(url, dest)
+            else:
+                with open(dest, "wb") as handle:
+                    handle.write(data or b"")
+        except Exception as error:
+            self.log("save incoming file {} failed: {}".format(name, error))
+            try:
+                if os.path.exists(dest):
+                    os.remove(dest)
+            except OSError:
+                pass
+            return None
+        rel = os.path.join("incoming", folder_name, os.path.basename(dest))
+        return rel.replace(os.sep, "/")
+
+    def put_blob(self, name, data, media_type=None):
+        """Store bytes in the core as a blob via blob.open/write/close."""
+        params = {"name": name, "size": len(data)}
+        if media_type:
+            params["media_type"] = media_type
+        opened = self._core("blob.open", params, timeout=30.0) or {}
+        upload = opened.get("upload")
+        if not upload:
+            raise RuntimeError("blob.open returned no upload id")
+        offset = 0
+        for start in range(0, len(data), BLOB_CHUNK):
+            chunk = data[start:start + BLOB_CHUNK]
+            self._core("blob.write", {
+                "upload": upload, "offset": offset,
+                "data": base64.b64encode(chunk).decode("ascii"),
+            }, timeout=30.0)
+            offset += len(chunk)
+        return self._core("blob.close", {"upload": upload}, timeout=60.0) or {}
+
+    def _fetch_attachments(self, raw, event, session=None, msg_id=""):
+        """Download QQ message attachments and store them as Miyu blobs.
+
+        Attachments over 20 MiB and ones the core refuses to store as blobs
+        are saved into the session workspace and mentioned by path, so the
+        AI can still read them with its tools.
+
+        Returns (attachments, attached_urls, notes): the session.send
+        `attachments` list, the URLs that were attached (for venue.media
+        `shown`), and notes for the ones that were not attached as blobs.
+        """
+        attachments, attached, notes = [], set(), []
+        for item in raw.get("attachments") or []:
+            if not isinstance(item, dict):
+                continue
+            content_type = str(item.get("content_type") or "")
+            filename = item.get("filename")
+            venue_url = str(item.get("url") or "")
+            url = venue_url
+            media_type = self._attachment_media_type(content_type, filename)
+            if media_type == "audio/silk":
+                wav_url = str(item.get("voice_wav_url") or "")
+                if wav_url:
+                    url = wav_url
+                    media_type = "audio/wav"
+                    filename = (os.path.splitext(str(filename))[0] if filename else "voice") + ".wav"
+            name = self._attachment_name(filename, media_type)
+            if not url:
+                notes.append("{}（缺少下载地址）".format(name))
+                continue
+            try:
+                size = int(item.get("size")) if item.get("size") is not None else None
+            except (TypeError, ValueError):
+                size = None
+            if size is not None and size > LARGE_ATTACHMENT_LIMIT:
+                notes.append("{}（{} 字节，超过 {} MiB 上限）".format(
+                    name, size, LARGE_ATTACHMENT_LIMIT // (1024 * 1024)))
+                continue
+            if size is not None and size > SHOWN_MAX_BYTES:
+                rel = self._save_incoming_file(session, msg_id, name, url=url)
+                if rel:
+                    notes.append("{}（超过 20 MiB，已保存到会话工作目录 {}）".format(name, rel))
+                else:
+                    notes.append("{}（超过 20 MiB，保存到会话工作目录失败）".format(name))
+                continue
+            try:
+                data = self._download_attachment(url)
+            except Exception as error:
+                self.log("download attachment {} failed: {}".format(name, error))
+                notes.append("{}（下载失败）".format(name))
+                continue
+            if not data:
+                notes.append("{}（内容为空）".format(name))
+                continue
+            if len(data) > SHOWN_MAX_BYTES:
+                rel = self._save_incoming_file(session, msg_id, name, data=data)
+                if rel:
+                    notes.append("{}（超过 20 MiB，已保存到会话工作目录 {}）".format(name, rel))
+                else:
+                    notes.append("{}（超过 20 MiB，保存到会话工作目录失败）".format(name))
+                continue
+            try:
+                stored = self.put_blob(name, data, media_type)
+            except Exception as error:
+                self.log("store attachment {} failed: {}".format(name, error))
+                rel = self._save_incoming_file(session, msg_id, name, data=data)
+                if rel:
+                    notes.append("{}（无法附加，已保存到会话工作目录 {}）".format(name, rel))
+                else:
+                    notes.append("{}（无法附加）".format(name))
+                continue
+            blob = stored.get("blob")
+            if not blob:
+                rel = self._save_incoming_file(session, msg_id, name, data=data)
+                if rel:
+                    notes.append("{}（无法附加，已保存到会话工作目录 {}）".format(name, rel))
+                else:
+                    notes.append("{}（无法附加）".format(name))
+                continue
+            attachments.append({
+                "blob": blob,
+                "name": stored.get("name") or name,
+                "media_type": stored.get("media_type") or media_type or "application/octet-stream",
+            })
+            if venue_url:
+                attached.add(venue_url)
+            attached.add(url)
+        return attachments, attached, notes
 
     # Outgoing (Miyu event push -> QQ) ----------------------------------
 
@@ -621,6 +907,8 @@ class Bridge:
                 ctx = self._reply_ctx.get(session)
                 if ctx and time.time() - ctx["at"] > 3600:
                     self._reply_ctx.pop(session, None)
+        elif kind == "tool.result":
+            self._forward_tool_media(session, event)
 
     def _target(self, venue):
         parts = str(venue).split(":")
@@ -717,7 +1005,8 @@ class Bridge:
         if not state:
             return
         kind, target, ctx, use_msg_id = state
-        if kind not in ("group", "user"):
+        api_kind = "user" if kind == "private" else kind
+        if api_kind not in ("group", "user"):
             return
         try:
             data = self.read_blob(blob, session)
@@ -725,7 +1014,7 @@ class Bridge:
                 return
             ext = ".png" if (media_type or "").endswith("png") else ".jpg"
             self.send_media(
-                kind, target, data=data, file_name="image" + ext,
+                api_kind, target, data=data, file_name="image" + ext,
                 file_type=1,
                 msg_id=ctx["msg_id"] if use_msg_id else None,
                 msg_seq=ctx["seq"] if use_msg_id else None,
@@ -735,6 +1024,126 @@ class Bridge:
                     ctx["seq"] += 1
         except Exception as error:
             self.log("forward image blob failed: {}".format(error))
+
+    def _forward_tool_media(self, session, event):
+        """Send images the AI produced/displayed in this turn to the QQ chat.
+
+        Tools report outgoing images either in `body.sent` (stickers, voice)
+        or as `file.shown` effects from the `show` tool; both belong to the
+        user on QQ even when no Miyu head is open to display them.
+        """
+        body = event.get("body") or {}
+        turn = event.get("turn")
+        for item in body.get("sent") or []:
+            if isinstance(item, dict) and item.get("blob"):
+                self._forward_sent_item(session, item, turn)
+        for effect in body.get("effects") or []:
+            if isinstance(effect, dict) and effect.get("kind") == "file.shown":
+                self._forward_shown_file(session, effect, turn)
+
+    def _forward_sent_item(self, session, item, turn):
+        blob = str(item.get("blob") or "")
+        media_type = str(item.get("media_type") or "")
+        name = str(item.get("name") or item.get("alt") or "").strip()
+        sticker = bool(item.get("sticker"))
+        is_voice = bool(item.get("voice")) or media_type.startswith("audio/")
+        extension = MEDIA_EXT.get(media_type, "")
+        if not name:
+            name = ("voice" if is_voice else "sticker" if sticker else "image") + extension
+        elif "." not in os.path.basename(name):
+            name += extension
+        try:
+            data = self.read_blob(blob, session)
+        except Exception as error:
+            self.log("read sent blob {} failed: {}".format(blob, error))
+            return
+        if not data:
+            self.log("sent blob {} is empty".format(blob))
+            return
+        file_type = detect_file_type(name, media_type)
+        if sticker and file_type == 4:
+            file_type = 1
+        self._send_media_reply(session, data, name, file_type, turn, images=[blob])
+
+    def _forward_shown_file(self, session, effect, turn):
+        path = str(effect.get("path") or "")
+        if not path:
+            return
+        name = str(effect.get("name") or os.path.basename(path) or "file")
+        media_type = str(effect.get("media_type") or "")
+        try:
+            size = int(effect.get("size")) if effect.get("size") is not None else os.path.getsize(path)
+        except (OSError, TypeError, ValueError):
+            self.log("shown file is unreadable: {}".format(name))
+            return
+        if size <= 0 or size > SHOWN_MAX_BYTES:
+            self.log("shown file skipped ({} bytes): {}".format(size, name))
+            return
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read(SHOWN_MAX_BYTES + 1)
+        except OSError as error:
+            self.log("shown file read failed for {}: {}".format(name, error))
+            return
+        if len(data) > SHOWN_MAX_BYTES:
+            self.log("shown file too large: {}".format(name))
+            return
+        self._send_media_reply(session, data, name, detect_file_type(name, media_type), turn)
+
+    def _send_media_reply(self, session, data, file_name, file_type, turn, text="", images=None):
+        """Upload media to QQ as a reply for this venue session and log venue.delivered."""
+        state = self._reply_state(session)
+        if not state:
+            return False
+        kind, target, ctx, use_msg_id = state
+        api_kind = "user" if kind == "private" else kind
+        if api_kind not in ("group", "user"):
+            return False
+
+        def _send(kind_of_file):
+            return self.send_media(
+                api_kind, target, data=data, file_name=file_name, file_type=kind_of_file,
+                msg_id=ctx["msg_id"] if use_msg_id else None,
+                msg_seq=ctx["seq"] if use_msg_id else None,
+            )
+
+        try:
+            result = _send(file_type)
+        except Exception as error:
+            lower = file_name.lower()
+            if file_type == 1 and not lower.endswith((".png", ".jpg", ".jpeg", ".gif")):
+                # QQ may refuse uncommon image formats (webp/bmp) as images:
+                # fall back to sending them as a file attachment.
+                try:
+                    result = _send(4)
+                except Exception as retry_error:
+                    self.log("send media to {}:{} failed: {}".format(kind, target, retry_error))
+                    return False
+            else:
+                self.log("send media to {}:{} failed: {}".format(kind, target, error))
+                return False
+        if use_msg_id:
+            with self._lock:
+                ctx["seq"] += 1
+        sent_id = result.get("id") if isinstance(result, dict) else None
+        # Only log venue.delivered when there is something to render (text or
+        # image hashes) and the platform returned a message id; shown files
+        # have no blob hash and are not logged as empty deliveries.
+        if (text or images) and sent_id and turn is not None:
+            body = {
+                "line": session,
+                "turn": turn,
+                "to": ctx.get("to") or [],
+                "msg": str(sent_id),
+                "text": text,
+            }
+            if images:
+                body["images"] = images
+            try:
+                self._core("events.append", {"session": session, "kind": "venue.delivered", "body": body})
+            except Exception as error:
+                self.log("events.append venue.delivered (media) failed: {}".format(error))
+        return True
 
     def read_blob(self, blob, session=None):
         """Read a Miyu blob in chunks via blob.get, return raw bytes."""
@@ -772,11 +1181,12 @@ class Bridge:
         return self.api.send_media(kind, target, file_info, msg_id=msg_id, msg_seq=msg_seq)
 
     def send_media_to_venue(self, venue, **kwargs):
-        """Upload and send media to a venue id like qbot:group:<id>."""
+        """Upload and send media to a venue id like qbot:group:<id> / qbot:private:<id>."""
         kind, target = self._target(venue)
-        if kind not in ("group", "user") or not target:
+        api_kind = "user" if kind == "private" else kind
+        if api_kind not in ("group", "user") or not target:
             raise ValueError("rich media requires qbot:group:<id> or qbot:private:<id>")
-        return self.send_media(kind, target, **kwargs)
+        return self.send_media(api_kind, target, **kwargs)
 
 
 BUILTIN_TOOLS = [
@@ -808,23 +1218,22 @@ BUILTIN_TOOLS = [
     },
     {
         "name": "qbot_send_media",
-        "description": "Upload and send an image, video, voice or file to a QQ group or user. Provide exactly one of url, data (base64 or local file path), or file_info.",
+        "description": "Upload and send an image, video, voice or file to the current QQ chat (or a specified one). Use this to send pictures, stickers or files to the QQ user; provide exactly one of url, data (absolute local file path or base64), or file_info.",
         "input_schema": {
             "type": "object",
             "properties": {
-                "target": {"type": "string", "description": "Venue qbot:group:<id> / qbot:private:<id>, or a bare openid."},
+                "target": {"type": "string", "description": "Optional; defaults to the current QQ chat inside a QQ conversation. Venue qbot:group:<id> / qbot:private:<id>, or a bare openid."},
                 "url": {"type": "string", "description": "Public http(s) URL of the media (platform downloads it)."},
-                "data": {"type": "string", "description": "Base64 bytes or an absolute local file path."},
+                "data": {"type": "string", "description": "Absolute local file path or base64 bytes."},
                 "file_info": {"type": "string", "description": "Existing file_info from a previous upload."},
                 "file_name": {"type": "string", "description": "File name, used to guess media type."},
                 "file_type": {"type": "integer", "description": "1=image, 2=video, 3=voice, 4=file; guessed from file_name if omitted."},
                 "is_private": {"type": "boolean", "description": "Treat a bare openid as a user (default group)."},
                 "force_chunked": {"type": "boolean", "description": "Force chunked upload for local data."},
             },
-            "required": ["target"],
         },
         "access": "outbound",
-        "venues": ["local"],
+        "venues": ["local", "private", "group"],
         "display_name": {"en": "Send QQ media", "zh": "发送 QQ 富媒体"},
         "subject": "target",
     },

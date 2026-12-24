@@ -9,7 +9,7 @@
 - **QQ 官方 API v2**：`Access Token` 自动获取与刷新、单聊 / 群聊 / 频道消息收发、被动回复 `msg_id` + `msg_seq` 去重与拆条。
 - **两种传输方式**：WebSocket 网关（Hello / Identify / Heartbeat / Resume 自动重连）或 HTTP **Webhook 回调**（Ed25519 验签、`op=13` 回调地址校验、`op=0` 事件 ACK、`op=1` 心跳回包、事件去重）。
 - **Miyu 场所会话桥接**：每个 QQ 群 / 私聊对应一个 **新建的 Miyu 聊天会话**（首次来消息时通过 `venue.session` 创建并记录，之后一直沿用同一会话，聊天记录按该会话存储）；可用 `miyu-qbot.session_idle_minutes` 设置空闲多久后开新会话（默认 `0` 表示始终沿用同一个会话、不新开）；重启后通过 `venue.sessions` 恢复映射，会话被删或日志损坏时自动新建一个。消息经 `session.send` 带 `as` / `venue` 交给 AI，订阅 `events` 流，把 `message.assistant` 发回 QQ 并记 `venue.delivered`。
-- **富媒体上传与发送**：支持 URL 上传、二进制直传（≤5 MiB）、分片上传（预上传 → PUT 分片 → 分片完成 → 合并）三种方式，单聊/群聊隔离；自动把 Miyu 会话里 AI 发出的图片（`blob.get`）转传为 QQ 富媒体消息。
+- **富媒体双向收发**：QQ 发来的图片、文件、语音、视频（`attachments`）会下载并通过 `blob.open/write/close` 存成 Miyu blob，作为 `session.send` 的附件交给 AI（≤20 MiB，失败/超限会附说明）；AI 在 QQ 会话里发出去的图片/表情（`tool.result` 的 `sent`）、用 `show` 展示的文件（`file.shown` 效果，≤20 MiB）以及 `qbot_send_media` 会按图片/视频/语音/文件类型自动上传发送到对应 QQ 会话。支持 URL 上传、二进制直传（≤5 MiB）、分片上传（预上传 → PUT 分片 → 分片完成 → 合并），单聊/群聊隔离。
 - **插件开发**：把 `.py` 文件放进 `MIYU_CONFIG_DIR/plugins/`，可拦截消息、处理事件、注册 Miyu 工具，支持热重载。
 - **扫码授权接入**：手机 QQ 扫码自动获取 `AppID` / `AppSecret`（无需手抄凭据），纯标准库实现 AES-256-GCM 解密与 QR 码生成，凭据以 `0600` 权限存到 `MIYU_CONFIG_DIR/credentials.json`。
 - 内置工具：`qbot_status`、`qbot_send`、`qbot_send_media`、`qbot_pair`、`qbot_pair_status`、`qbot_reload_plugins`。
@@ -109,14 +109,25 @@ miyu-qbot.webhook_path = "/qbot/webhook"
 
 `kind` 为 `group` 或 `user`，`target` 为 `group_openid` / `user_openid`。单聊与群聊的上传接口相互隔离，不能跨场景使用 `file_info`。`file_type` 省略时按扩展名或 MIME 推断（1 图片 / 2 视频 / 3 语音 / 4 文件）；超过 5 MiB 自动走分片上传，`force_chunked=True` 可强制分片。
 
-内置工具 `qbot_send_media` 示例（给 AI 或本地调用）：
+内置工具 `qbot_send_media` 示例（给 AI 或本地调用；在 QQ 群聊/私聊会话里 AI 可省略 `target`，默认发到当前会话）：
 
 ```text
 qbot_send_media(target="qbot:group:<group_openid>", url="https://example.com/a.png")
 qbot_send_media(target="qbot:private:<user_openid>", data="/abs/path/report.pdf")
+qbot_send_media(data="/abs/path/sticker.webp")   # QQ 会话内，默认发到当前聊天
 ```
 
-插件里可用 `api.send_media(target, url=..., data=..., file_name=...)` 或 `api.upload("group", target, ...)` 获取 `file_info`。此外，Miyu 会话里 AI 回复携带的图片块会通过 `blob.get` 读取并自动上传转发到 QQ。
+插件里可用 `api.send_media(target, url=..., data=..., file_name=...)` 或 `api.upload("group", target, ...)` 获取 `file_info`。
+
+**AI 媒体自动转发（Miyu → QQ）**：桥订阅会话事件，处理 `tool.result` 中的两类媒体并自动上传发送到对应 QQ 群/私聊：
+
+- `body.sent`（表情包/发图工具的输出，通过 `blob.get` 读取）：图片/表情按图片发送，视频、语音、文件按类型发送，并记 `venue.delivered`（带 `images` 哈希）。
+- `body.effects` 里 `kind = "file.shown"` 的展示文件（用 `show` 工具展示的本地图片、PDF 等，直接读本地路径，超过 20 MiB 跳过）：常见图片类型（png/jpeg/gif/webp）按图片发送，其余按视频/文件发送；webp/bmp 等 QQ 拒绝当图片时自动改按文件发送。
+- 文件类型按内容/扩展名自动判断（1 图片 / 2 视频 / 3 语音 / 4 文件），PDF、txt、zip、doc 等任意文件以 QQ 文件消息发送。
+
+**QQ 媒体入站（QQ → Miyu）**：用户发来的图片、文件、语音、视频（消息里的 `attachments`）会逐个下载（签名 URL，失败时带 `Authorization: QQBot <token>` 重试），通过 `blob.open` / `blob.write` / `blob.close`（每块 512 KiB）存成 Miyu blob，并作为 `session.send` 的 `attachments`（`{blob, name, media_type}`）附加给 AI；同时 `venue.media` 记录每样附件（成功附加的标 `shown: true`）。纯媒体消息（无文字）的 `text` 为空字符串，不再塞占位文本。
+
+**超过 20 MiB 的附件**：Miyu blob 上限为 20 MiB，超过时（或核心拒绝存 blob 时，例如无法缩小的超大动图）桥会流式下载到**会话工作目录** `incoming/<消息编号>/<文件名>`（上限 200 MiB），并在正文附注该相对路径，AI 可用 `read` / `shell` 等工具直接读取处理；下载失败仍会附注原因，消息不会丢。
 
 ## 插件开发
 

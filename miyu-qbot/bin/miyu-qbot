@@ -15,7 +15,7 @@ from qbot.bridge import SETTINGS_PREFIX, Bridge, BUILTIN_TOOLS  # noqa: E402
 from qbot.plugins import PluginApi  # noqa: E402
 
 PACKAGE_ID = "miyu-qbot"
-VERSION = "1.1.3"
+VERSION = "1.2.0"
 
 ext = Extension(PACKAGE_ID, VERSION)
 bridge = None
@@ -100,32 +100,38 @@ def tool_send(args, call):
 
 @ext.tool(
     "qbot_send_media",
-    "Upload and send an image, video, voice or file to a QQ group or user. Provide exactly one of url, data (base64 or local file path), or file_info.",
+    "Upload and send an image, video, voice or file to the current QQ chat (or a specified one). Use this to send pictures, stickers or files to the QQ user; provide exactly one of url, data (absolute local file path or base64), or file_info.",
     {
         "type": "object",
         "properties": {
-            "target": {"type": "string", "description": "Venue qbot:group:<id> / qbot:private:<id>, or a bare openid."},
+            "target": {"type": "string", "description": "Optional; defaults to the current QQ chat inside a QQ conversation. Venue qbot:group:<id> / qbot:private:<id>, or a bare openid."},
             "url": {"type": "string", "description": "Public http(s) URL of the media (platform downloads it)."},
-            "data": {"type": "string", "description": "Base64 bytes or an absolute local file path."},
+            "data": {"type": "string", "description": "Absolute local file path or base64 bytes."},
             "file_info": {"type": "string", "description": "Existing file_info from a previous upload."},
             "file_name": {"type": "string", "description": "File name, used to guess media type."},
             "file_type": {"type": "integer", "description": "1=image, 2=video, 3=voice, 4=file; guessed from file_name if omitted."},
             "is_private": {"type": "boolean", "description": "Treat a bare openid as a user (default group)."},
             "force_chunked": {"type": "boolean", "description": "Force chunked upload for local data."},
         },
-        "required": ["target"],
     },
     access="outbound",
-    venues=("local",),
+    venues=("local", "private", "group"),
     display_name={"en": "Send QQ media", "zh": "发送 QQ 富媒体"},
     subject="target",
 )
 def tool_send_media(args, call):
     b = get_bridge()
     target = str(args.get("target") or "").strip()
-    venue = target if target.startswith("qbot:") else (
-        "qbot:private:" + target if args.get("is_private") else "qbot:group:" + target
-    )
+    if target:
+        venue = target if target.startswith("qbot:") else (
+            "qbot:private:" + target if args.get("is_private") else "qbot:group:" + target
+        )
+    else:
+        session = getattr(call, "session", None)
+        with b._lock:
+            venue = b._by_session.get(session) if session else None
+        if not venue:
+            return Reply(text="target is required outside a QQ chat session.", error=True)
     kwargs = {
         key: args.get(key) for key in ("url", "data", "file_info", "file_name", "file_type", "force_chunked")
         if args.get(key) is not None

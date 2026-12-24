@@ -309,8 +309,7 @@ class QQApi:
                                    msg_type=7, media=media, message_reference=message_reference)
         if kind == "user":
             return self.send_user(target, "", msg_id=msg_id, msg_seq=msg_seq,
-                                  msg_type=7, media=media, is_wakeup=is_wakeup,
-                                  message_reference=message_reference)
+                                  msg_type=7, media=media, is_wakeup=is_wakeup)
         raise ValueError("rich media messages support only group and user, got " + str(kind))
 
     def upload_media(self, kind, target, url=None, data=None, file_name=None,
