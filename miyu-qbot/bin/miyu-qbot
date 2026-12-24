@@ -61,6 +61,7 @@ def tool_status(args, call):
         "session_id": getattr(gw, "session_id", None),
         "webhook": wh.status() if wh else None,
         "venues": sorted(b._sessions.keys()),
+        "sessions": dict(b._sessions),
         "plugins": [p["name"] for p in b.plugins.plugins],
     }
     return Reply(text=json.dumps(status, ensure_ascii=False, indent=2), data=status)

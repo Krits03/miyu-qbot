@@ -12,7 +12,7 @@ Unlike the official `im` package (OneBot v11, personal account + NapCat), `miyu-
 
 - **WebSocket gateway**: Hello / Identify / Heartbeat / Resume with auto-reconnect.
 - **Webhook callbacks**: Ed25519 signature verification, op=13 callback validation, op=0 event ACK, op=1 heartbeat reply and event-id dedup.
-- **Miyu venue bridge**: QQ message → `venue.session` → `session.send` with `as` / `venue` → subscribe `events` → forward `message.assistant` back to QQ and log `venue.delivered`.
+- **Miyu venue bridge**: each QQ group / private chat maps to one newly created Miyu chat session (created via `venue.session` on the first message, reused afterwards so chat records are stored in that session; recovered from `venue.sessions` on restart and recreated if deleted). Messages go through `session.send` with `as` / `venue`, `events` are subscribed, and `message.assistant` is forwarded back to QQ with `venue.delivered` logged.
 - **Rich media upload**: URL upload, direct binary upload (<= 5 MiB) and chunked upload (prepare -> presigned PUT -> part_finish -> merge), with group/private isolation; AI images from Miyu sessions are forwarded via `blob.get`.
 - **Plugins**: drop `.py` files into `MIYU_CONFIG_DIR/plugins/` to intercept messages, handle events, and register Miyu tools; hot reload supported.
 - **QR scan-to-bind**: scan with mobile QQ to obtain AppID/AppSecret automatically; pure-stdlib AES-256-GCM and QR generation, credentials saved as `0600` in `MIYU_CONFIG_DIR/credentials.json`.

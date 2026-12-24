@@ -214,7 +214,7 @@ class Bridge:
         if event == "C2C_MESSAGE_CREATE":
             author = d.get("author") or {}
             peer = author.get("user_openid") or author.get("id")
-            return ("qbot:private:" + str(peer), "private", str(peer),
+            return ("qbot:private:" + str(peer), "private", "qbot:" + str(peer),
                     d.get("content") or "", d.get("id"),
                     {"id": "qbot:" + str(peer), "name": author.get("username") or "", "role": "member"},
                     d)
@@ -238,7 +238,7 @@ class Bridge:
         if event == "DIRECT_MESSAGE_CREATE":
             author = d.get("author") or {}
             peer = author.get("id")
-            return ("qbot:private:" + str(peer), "private", str(peer),
+            return ("qbot:private:" + str(peer), "private", "qbot:" + str(peer),
                     d.get("content") or "", d.get("id"),
                     {"id": "qbot:" + str(peer), "name": author.get("username") or "", "role": "member"},
                     d)
@@ -251,23 +251,49 @@ class Bridge:
         with self._lock:
             return self._sessions.get(venue)
 
-    def ensure_session(self, venue, kind, peer):
+    def ensure_session(self, venue, kind, peer, fresh=False):
+        """Return the Miyu chat session for a QQ venue, creating it on first contact.
+
+        One Miyu session per QQ group / private chat. `venue.session` returns
+        the venue's existing main session or creates a new one; the mapping is
+        kept for the bridge's lifetime and recovered from `venue.sessions` on
+        restart. Pass `fresh=True` to force a new session (used when the old
+        one is unreadable).
+        """
         with self._lock:
-            if venue in self._sessions:
+            if not fresh and venue in self._sessions:
                 return self._sessions[venue]
-            params = {"venue": venue, "kind": kind}
-            if kind == "private":
-                params["peer"] = peer
-            sandbox = self.setting("sandbox", False)
-            if sandbox is False:
-                params["sandbox"] = False
+        params = {"venue": venue, "kind": kind}
+        if kind == "private":
+            params["peer"] = peer
+        sandbox = self.setting("sandbox", False)
+        if sandbox is False:
+            params["sandbox"] = False
+        if fresh:
+            params["fresh"] = True
+        try:
             result = self._core("venue.session", params) or {}
-            session = result.get("session")
-            if session:
+        except Exception as error:
+            self.log("venue.session failed for {}: {}".format(venue, error))
+            return None
+        session = result.get("session")
+        if session:
+            with self._lock:
                 self._sessions[venue] = session
                 self._by_session[session] = venue
-                self._subscribe(session)
-            return session
+            if result.get("created"):
+                self.log("new Miyu chat session {} for venue {}".format(session, venue))
+            self._subscribe(session)
+        return session
+
+    def _forget_session(self, venue, session):
+        """Drop cached venue->session mapping (e.g. after the session was deleted)."""
+        with self._lock:
+            if self._sessions.get(venue) == session:
+                self._sessions.pop(venue, None)
+            self._by_session.pop(session, None)
+            self._subscribed.pop(session, None)
+            self._reply_ctx.pop(session, None)
 
     def _subscribe(self, session):
         if session in self._subscribed:
@@ -341,7 +367,7 @@ class Bridge:
         with self._lock:
             self._reply_ctx[session] = {
                 "msg_id": msg_id, "seq": 1, "at": time.time(), "venue": venue,
-                "target": self._target(venue), "kind": kind,
+                "target": self._target(venue), "kind": kind, "to": [sender["id"]],
             }
         body = self._venue_body(event, raw, sender, message)
         params = {
@@ -357,7 +383,27 @@ class Bridge:
         try:
             self._core("session.send", params)
         except Exception as error:
-            self.log("session.send failed for {}: {}".format(venue, error))
+            reason = getattr(error, "reason", None)
+            if reason in ("session_not_found", "session_read_only"):
+                # The session was deleted or its log is broken: forget the
+                # mapping and create a new chat session for this venue.
+                self.log("chat session {} unavailable ({}), creating a new one for {}".format(
+                    session, reason, venue))
+                self._forget_session(venue, session)
+                session = self.ensure_session(venue, kind, peer, fresh=(reason == "session_read_only"))
+                if session:
+                    with self._lock:
+                        self._reply_ctx[session] = {
+                            "msg_id": msg_id, "seq": 1, "at": time.time(), "venue": venue,
+                            "target": self._target(venue), "kind": kind, "to": [sender["id"]],
+                        }
+                    params["session"] = session
+                    try:
+                        self._core("session.send", params)
+                    except Exception as retry_error:
+                        self.log("session.send retry failed for {}: {}".format(venue, retry_error))
+            else:
+                self.log("session.send failed for {}: {}".format(venue, error))
 
     def _venue_body(self, event, raw, sender, message):
         body = {
@@ -400,11 +446,11 @@ class Bridge:
             blocks = body.get("blocks") or []
             texts = [b.get("text") for b in blocks if b.get("type") == "text" and b.get("text")]
             if texts:
-                self._deliver(session, "\n".join(texts), event.get("seq"), event.get("turn"))
+                self._deliver(session, "\n".join(texts), session, event.get("turn"))
             # Forward images the AI produced (e.g. via render / image tools) to QQ.
             for block in blocks:
                 if block.get("type") == "image" and block.get("blob"):
-                    self._deliver_blob(session, block["blob"], event.get("seq"), event.get("turn"),
+                    self._deliver_blob(session, block["blob"], session, event.get("turn"),
                                        block.get("media_type"))
         elif kind == "turn.ended":
             with self._lock:
@@ -477,7 +523,7 @@ class Bridge:
                 "body": {
                     "line": line,
                     "turn": turn,
-                    "to": [ctx.get("venue") or venue],
+                    "to": ctx.get("to") or [venue],
                     "msg": sent_id or "",
                     "text": text[:4000],
                 },
