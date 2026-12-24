@@ -15,7 +15,7 @@ from qbot.bridge import Bridge, BUILTIN_TOOLS  # noqa: E402
 from qbot.plugins import PluginApi  # noqa: E402
 
 PACKAGE_ID = "miyu-qbot"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 
 ext = Extension(PACKAGE_ID, VERSION)
 bridge = None
@@ -194,6 +194,37 @@ def tool_reload(args, call):
 
 
 # ---------------------------------------------------------------------------
+# Methods for the web UI (called via package.call)
+# ---------------------------------------------------------------------------
+
+@ext.method("pair.start", timeout_ms=30000)
+def method_pair_start(params, caller):
+    """Start the QR bind flow; returns the connect URL and QR SVG."""
+    b = get_bridge()
+    b.start_pair()
+    return b.pair_info(include_qr=True)
+
+
+@ext.method("pair.status", timeout_ms=15000)
+def method_pair_status(params, caller):
+    """Current QR pairing state (QR included while waiting so refreshes show up)."""
+    return get_bridge().pair_info(include_qr=True)
+
+
+@ext.method("pair.cancel", timeout_ms=15000)
+def method_pair_cancel(params, caller):
+    b = get_bridge()
+    b.cancel_pair()
+    return b.pair_info(include_qr=False)
+
+
+@ext.method("account.status", timeout_ms=15000)
+def method_account_status(params, caller):
+    """Bound bot summary: AppID, credential source and connection state."""
+    return get_bridge().account_info()
+
+
+# ---------------------------------------------------------------------------
 # Core notifications
 # ---------------------------------------------------------------------------
 
@@ -212,13 +243,16 @@ def on_config(changed):
         if v is None:
             b.config.pop(k, None)
     # Credentials can be supplied later on the settings screen.
-    b.api.app_id = b.setting("app_id", "")
-    b.api.app_secret = b.setting("app_secret", "")
+    b.api.app_id = b.setting("app_id", "") or ""
+    b.api.app_secret = b.setting("app_secret", "") or ""
     env = b.setting("env", "prod")
     b.api.env = env
     from qbot.api import SANDBOX_API, PROD_API
     b.api.base = SANDBOX_API if env == "sandbox" else PROD_API
-    if b.gateway is None and b.api.app_id and b.api.app_secret:
+    # Keep using credentials saved by QR pairing when the settings secret is empty.
+    if not b.api.app_secret:
+        b.apply_saved_credentials()
+    if b.gateway is None and b.webhook is None and b.api.app_id and b.api.app_secret:
         b.start()
 
 

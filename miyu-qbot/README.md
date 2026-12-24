@@ -11,7 +11,7 @@
 - **Miyu 场所会话桥接**：每个 QQ 群 / 私聊对应一个 **新建的 Miyu 聊天会话**（首次来消息时通过 `venue.session` 创建并记录，之后一直沿用同一会话，聊天记录按该会话存储）；重启后通过 `venue.sessions` 恢复映射，会话被删或日志损坏时自动新建一个。消息经 `session.send` 带 `as` / `venue` 交给 AI，订阅 `events` 流，把 `message.assistant` 发回 QQ 并记 `venue.delivered`。
 - **富媒体上传与发送**：支持 URL 上传、二进制直传（≤5 MiB）、分片上传（预上传 → PUT 分片 → 分片完成 → 合并）三种方式，单聊/群聊隔离；自动把 Miyu 会话里 AI 发出的图片（`blob.get`）转传为 QQ 富媒体消息。
 - **插件开发**：把 `.py` 文件放进 `MIYU_CONFIG_DIR/plugins/`，可拦截消息、处理事件、注册 Miyu 工具，支持热重载。
-- **扫码授权接入**：手机 QQ 扫码自动获取 `AppID` / `AppSecret`（无需手抄凭据），纯标准库实现 AES-256-GCM 解密与 QR 码生成，凭据以 `0600` 权限存到 `MIYU_CONFIG_DIR/credentials.json`。
+- **扫码授权接入**：手机 QQ 扫码自动获取 `AppID` / `AppSecret`（无需手抄凭据），支持网页界面侧边栏卡片 / 新会话首页一键扫码、终端 `miyu qbot pair` 与 AI 工具三种入口；纯标准库实现 AES-256-GCM 解密与 QR 码生成，凭据以 `0600` 权限存到 `MIYU_CONFIG_DIR/credentials.json`。
 - 内置工具：`qbot_status`、`qbot_send`、`qbot_send_media`、`qbot_pair`、`qbot_pair_status`、`qbot_reload_plugins`。
 
 ## 安装
@@ -64,6 +64,16 @@ miyu qbot pair
 **方式二：在 Miyu 会话里用工具**
 
 让 AI 调用 `qbot_pair` → 返回二维码 SVG（`data.qr_svg`）与授权链接 → 用 `qbot_pair_status`（可传 `qr: true` 获取二维码、或 `cancel: true` 取消）查询进度。扫码完成后会自动写入凭据并启动网关。
+
+**方式三：网页界面一键扫码（推荐）**
+
+安装并启用本软件包后，Miyu 网页界面会出现两个入口：
+
+- **右侧边栏卡片「QQ 机器人扫码授权」**：点击「扫码授权」直接显示二维码、授权链接与复制按钮，每 1.5 秒轮询状态；支持取消、重新扫码授权，卡片内显示 AppID、凭据来源、传输方式与连接状态。
+- **新会话首页引导**：尚未授权时在输入框下方提示「QQ 机器人尚未授权」，点一次即可弹出二维码；授权后自动隐藏。
+- 左侧栏「更多」菜单里也有「扫码授权 QQ 机器人」入口。
+
+扫码成功后 `AppID` 会自动回填到设置页，`AppSecret` 保存在 `credentials.json`，扩展自动启动网关；网页通过 `package.call` 调用扩展登记的 `pair.start` / `pair.status` / `pair.cancel` / `account.status` 方法，二维码由扩展本地生成 SVG 下发，不经过第三方服务。
 
 凭据优先级：设置页的 `qbot.app_id` / `qbot.app_secret` > `credentials.json`。扫码只取得凭据，IP 白名单、intents 与主动消息等权限仍需在开放平台配置；二维码约 10 分钟有效，过期自动刷新（最多 3 次）。协议基于 QQBot Connector 1.2.0 的 `q.qq.com/lite/create_bind_task` 与 `poll_bind_result`，本地用 32 字节随机 AES-256-GCM 密钥解密 `bot_encrypt_secret`，密钥不出现在日志与二维码中。
 
@@ -170,6 +180,10 @@ miyu-qbot/
 │       ├── webhook.py    # Webhook HTTP 回调服务器（Ed25519 验签 / op=13 / ACK）
 │       ├── crypto.py     # 纯标准库 AES-256-GCM 与 Ed25519
 │       └── qrcode.py     # 纯标准库 QR 码生成（ASCII / SVG）
+├── web/                  # 网页界面扫码授权（侧边栏卡片 / 首页引导）
+│   ├── manifest.json
+│   ├── index.js
+│   └── style.css
 └── plugins/
     └── hello.py          # 示例插件
 ```

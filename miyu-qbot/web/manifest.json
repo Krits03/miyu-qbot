@@ -1,0 +1,97 @@
+{
+  "name": { "zh": "QQ 官方机器人接入", "en": "QQ Official Bot Integration" },
+  "inject": ["slots", "core", "host"],
+  "styles": ["style.css"],
+  "text": {
+    "zh": {
+      "card": {
+        "title": "QQ 机器人扫码授权",
+        "unbound": "用手机 QQ 扫码授权官方机器人，自动获取 AppID 与 AppSecret。",
+        "bound": "已绑定 QQ 机器人",
+        "connected": "已连接",
+        "disconnected": "未连接",
+        "app_id": "AppID",
+        "status": "连接状态",
+        "transport": "传输方式",
+        "source": "凭据来源",
+        "sources": {
+          "paired": "扫码授权",
+          "settings": "设置页填写",
+          "partial": "仅填写 AppID",
+          "none": "未配置"
+        },
+        "waiting": "等待手机 QQ 扫码确认…",
+        "starting": "正在生成二维码…",
+        "expired": "二维码已过期，正在刷新…",
+        "expired_final": "二维码已过期，请重新获取。",
+        "completed": "扫码成功，已自动开始连接。",
+        "cancelled": "已取消扫码授权。",
+        "timeout": "扫码超时，请重新获取二维码。",
+        "error": "扫码授权失败：{message}",
+        "hint": "打开手机 QQ 扫一扫，或在手机 QQ 中打开下方链接。",
+        "url": "授权链接",
+        "not_running": "扩展程序没有在运行，请在设置页启用或重启本软件包。"
+      },
+      "action": {
+        "pair": "扫码授权",
+        "repair": "重新扫码授权",
+        "cancel": "取消",
+        "copy": "复制链接",
+        "copied": "已复制",
+        "open": "打开链接",
+        "refresh": "刷新"
+      },
+      "home": {
+        "title": "QQ 机器人尚未授权",
+        "desc": "用手机 QQ 扫码即可自动完成 QQ 官方机器人授权，无需手动填写 AppID 和 AppSecret。",
+        "button": "扫码授权"
+      },
+      "menu": { "pair": "扫码授权 QQ 机器人" }
+    },
+    "en": {
+      "card": {
+        "title": "QQ bot QR authorization",
+        "unbound": "Scan with mobile QQ to authorize the official bot and get the AppID and AppSecret automatically.",
+        "bound": "QQ bot bound",
+        "connected": "Connected",
+        "disconnected": "Disconnected",
+        "app_id": "AppID",
+        "status": "Status",
+        "transport": "Transport",
+        "source": "Credential source",
+        "sources": {
+          "paired": "QR authorization",
+          "settings": "Entered in settings",
+          "partial": "AppID only",
+          "none": "Not configured"
+        },
+        "waiting": "Waiting for the QR code to be scanned in mobile QQ…",
+        "starting": "Generating the QR code…",
+        "expired": "The QR code expired, refreshing…",
+        "expired_final": "The QR code expired. Request a new one.",
+        "completed": "Authorization succeeded, connecting automatically.",
+        "cancelled": "QR authorization cancelled.",
+        "timeout": "QR authorization timed out. Request a new code.",
+        "error": "QR authorization failed: {message}",
+        "hint": "Scan the QR code in mobile QQ, or open the link below in mobile QQ.",
+        "url": "Authorization link",
+        "not_running": "The extension program is not running. Enable or restart this package in Settings."
+      },
+      "action": {
+        "pair": "Authorize by QR",
+        "repair": "Re-authorize by QR",
+        "cancel": "Cancel",
+        "copy": "Copy link",
+        "copied": "Copied",
+        "open": "Open link",
+        "refresh": "Refresh"
+      },
+      "home": {
+        "title": "QQ bot not authorized",
+        "desc": "Scan with mobile QQ to authorize the official QQ bot. No need to copy the AppID and AppSecret by hand.",
+        "button": "Authorize by QR"
+      },
+      "menu": { "pair": "Authorize QQ bot by QR" }
+    }
+  }
+}

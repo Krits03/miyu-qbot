@@ -225,13 +225,18 @@ class PairSession:
         def on_status(status, message):
             with self.lock:
                 self.message = message
-                if status in ("completed", "expired", "timeout", "error"):
+                if status in ("expired", "timeout", "error"):
                     self.state = status
 
         def worker():
             try:
-                pair(timeout=timeout, on_qr=on_qr, on_status=on_status,
-                     log=self.log, stop_event=self.stop_event)
+                result = pair(timeout=timeout, on_qr=on_qr, on_status=on_status,
+                              log=self.log, stop_event=self.stop_event)
+                if result:
+                    with self.lock:
+                        self.result = result
+                        self.state = "completed"
+                        self.message = "AppID {}".format(result.get("app_id") or "")
             except Exception as error:
                 with self.lock:
                     self.state = "error"
@@ -251,7 +256,8 @@ class PairSession:
     def info(self, include_qr=False):
         with self.lock:
             data = {"state": self.state, "message": self.message, "url": self.url,
-                    "task_id": self.task_id, "app_id": (self.result or {}).get("app_id")}
+                    "task_id": self.task_id, "app_id": (self.result or {}).get("app_id"),
+                    "active": bool(self.thread and self.thread.is_alive())}
             if include_qr:
                 data["qr_svg"] = self.qr_svg
                 data["qr_ascii"] = self.qr_ascii

@@ -68,6 +68,21 @@ class Bridge:
         self.api.app_secret = result["app_secret"]
         self.api._token = None
         self.api._expires_at = 0.0
+        # Mirror the AppID into the settings screen (non-secret, best effort);
+        # the AppSecret stays in credentials.json.
+        self.config["qbot.app_id"] = str(result["app_id"])
+        try:
+            self._core("config.set", {"changes": [
+                {"key": "qbot.app_id", "value": str(result["app_id"])}
+            ]}, timeout=10.0)
+        except Exception as error:
+            self.log("could not write qbot.app_id to settings: {}".format(error))
+        if self.gateway:
+            self.gateway.stop()
+            self.gateway = None
+        if self.webhook:
+            self.webhook.stop()
+            self.webhook = None
         with self._lock:
             self._started = False
         return self.start()
@@ -80,18 +95,60 @@ class Bridge:
         if not info.get("qr_svg"):
             time.sleep(0.1)
             info = self.pair_session.info(include_qr=True)
-        # Watch for completion and auto-start the gateway.
-        if self.pair_session.thread and not getattr(self.pair_session, "_watched", False):
-            self.pair_session._watched = True
-            thread = self.pair_session.thread
+        # Watch for completion and auto-start the gateway (once per worker thread).
+        thread = self.pair_session.thread
+        if thread and thread.is_alive() and getattr(self.pair_session, "_watched_thread", None) is not thread:
+            self.pair_session._watched_thread = thread
 
             def watch():
                 thread.join()
-                if self.pair_session.result:
+                if thread is self.pair_session.thread and self.pair_session.result:
                     self.apply_pair_result(self.pair_session.result)
 
             threading.Thread(target=watch, name="qbot-pair-watch", daemon=True).start()
         return info
+
+    def cancel_pair(self):
+        """Cancel the active pairing session, if any."""
+        if self.pair_session is not None:
+            return self.pair_session.cancel()
+        return {"state": "idle", "message": "no pairing"}
+
+    def pair_info(self, include_qr=True):
+        """Pairing state for the web page and tools, including the account summary."""
+        session = self.pair_session
+        if session is None:
+            info = {"state": "idle", "message": "", "url": None, "task_id": None, "app_id": None}
+        else:
+            info = session.info(include_qr=include_qr)
+        info["account"] = self.account_info()
+        return info
+
+    def account_info(self):
+        """Summary of the bound bot credentials and connection state (no secret)."""
+        settings_id = str(self.setting("app_id", "") or "")
+        settings_secret = str(self.setting("app_secret", "") or "")
+        saved = load_credentials()
+        if settings_id and settings_secret:
+            source = "settings"
+        elif saved:
+            source = "paired"
+        elif settings_id:
+            source = "partial"
+        else:
+            source = "none"
+        gateway = self.gateway
+        webhook = self.webhook
+        return {
+            "configured": bool(self.api.app_id and self.api.app_secret),
+            "source": source,
+            "app_id": str(self.api.app_id or ""),
+            "connected": bool(gateway and gateway.ready.is_set()) or bool(
+                webhook and webhook.status().get("running")),
+            "transport": self.transport(),
+            "env": self.api.env,
+            "bound_at": (saved or {}).get("bound_at") if source == "paired" else None,
+        }
 
     # Config helpers ----------------------------------------------------
 

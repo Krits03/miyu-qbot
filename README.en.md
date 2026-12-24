@@ -15,7 +15,7 @@ Unlike the official `im` package (OneBot v11, personal account + NapCat), `miyu-
 - **Miyu venue bridge**: each QQ group / private chat maps to one newly created Miyu chat session (created via `venue.session` on the first message, reused afterwards so chat records are stored in that session; recovered from `venue.sessions` on restart and recreated if deleted). Messages go through `session.send` with `as` / `venue`, `events` are subscribed, and `message.assistant` is forwarded back to QQ with `venue.delivered` logged.
 - **Rich media upload**: URL upload, direct binary upload (<= 5 MiB) and chunked upload (prepare -> presigned PUT -> part_finish -> merge), with group/private isolation; AI images from Miyu sessions are forwarded via `blob.get`.
 - **Plugins**: drop `.py` files into `MIYU_CONFIG_DIR/plugins/` to intercept messages, handle events, and register Miyu tools; hot reload supported.
-- **QR scan-to-bind**: scan with mobile QQ to obtain AppID/AppSecret automatically; pure-stdlib AES-256-GCM and QR generation, credentials saved as `0600` in `MIYU_CONFIG_DIR/credentials.json`.
+- **QR scan-to-bind**: scan with mobile QQ to obtain AppID/AppSecret automatically; one-click QR pairing in the web UI (sidebar card / home hint), `miyu qbot pair` in a terminal, or tools for the AI; pure-stdlib AES-256-GCM and QR generation, credentials saved as `0600` in `MIYU_CONFIG_DIR/credentials.json`.
 - Built-in tools: `qbot_status`, `qbot_send`, `qbot_send_media`, `qbot_pair`, `qbot_pair_status`, `qbot_reload_plugins`.
 
 ## Install
@@ -33,7 +33,9 @@ By default, groups only deliver `@bot` messages (`GROUP_AT_MESSAGE_CREATE`). Ful
 
 ## QR onboarding
 
-Run `miyu qbot pair` in a terminal to print a QR code and connect URL, then scan with mobile QQ — credentials are saved to `MIYU_CONFIG_DIR/credentials.json` and loaded automatically. Alternatively use the `qbot_pair` tool (returns QR SVG + URL) and `qbot_pair_status` (`qr: true`, or `cancel: true`). Settings take precedence over saved credentials. The protocol uses `q.qq.com/lite/create_bind_task` + `poll_bind_result` with a local 32-byte AES-256-GCM key to decrypt `bot_encrypt_secret`; IP allowlist and intents still need platform configuration.
+Run `miyu qbot pair` in a terminal to print a QR code and connect URL, then scan with mobile QQ — credentials are saved to `MIYU_CONFIG_DIR/credentials.json` and loaded automatically. Alternatively use the `qbot_pair` tool (returns QR SVG + URL) and `qbot_pair_status` (`qr: true`, or `cancel: true`).
+
+**Web UI (recommended)**: once the package is enabled, the Miyu web interface shows a **QQ bot QR authorization** card in the right sidebar (start pairing, view the QR code and link, copy the link, cancel, re-authorize, and see AppID / credential source / transport / connection status) plus a home hint while unbound and an entry in the left sidebar's More menu. The page calls the extension methods `pair.start` / `pair.status` / `pair.cancel` / `account.status` through `package.call`; the QR SVG is rendered locally by the extension. After scanning, the AppID is written back to Settings, the AppSecret stays in `credentials.json`, and the gateway starts automatically. Settings take precedence over saved credentials. The protocol uses `q.qq.com/lite/create_bind_task` + `poll_bind_result` with a local 32-byte AES-256-GCM key to decrypt `bot_encrypt_secret`; IP allowlist and intents still need platform configuration.
 
 ## Webhook mode
 
