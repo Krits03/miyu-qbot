@@ -11,11 +11,11 @@ import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from miyu_ext import Extension, Reply  # noqa: E402
-from qbot.bridge import Bridge, BUILTIN_TOOLS  # noqa: E402
+from qbot.bridge import SETTINGS_PREFIX, Bridge, BUILTIN_TOOLS  # noqa: E402
 from qbot.plugins import PluginApi  # noqa: E402
 
 PACKAGE_ID = "miyu-qbot"
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 
 ext = Extension(PACKAGE_ID, VERSION)
 bridge = None
@@ -194,37 +194,6 @@ def tool_reload(args, call):
 
 
 # ---------------------------------------------------------------------------
-# Methods for the web UI (called via package.call)
-# ---------------------------------------------------------------------------
-
-@ext.method("pair.start", timeout_ms=30000)
-def method_pair_start(params, caller):
-    """Start the QR bind flow; returns the connect URL and QR SVG."""
-    b = get_bridge()
-    b.start_pair()
-    return b.pair_info(include_qr=True)
-
-
-@ext.method("pair.status", timeout_ms=15000)
-def method_pair_status(params, caller):
-    """Current QR pairing state (QR included while waiting so refreshes show up)."""
-    return get_bridge().pair_info(include_qr=True)
-
-
-@ext.method("pair.cancel", timeout_ms=15000)
-def method_pair_cancel(params, caller):
-    b = get_bridge()
-    b.cancel_pair()
-    return b.pair_info(include_qr=False)
-
-
-@ext.method("account.status", timeout_ms=15000)
-def method_account_status(params, caller):
-    """Bound bot summary: AppID, credential source and connection state."""
-    return get_bridge().account_info()
-
-
-# ---------------------------------------------------------------------------
 # Core notifications
 # ---------------------------------------------------------------------------
 
@@ -245,7 +214,7 @@ def on_config(changed):
     b.api.env = env
     from qbot.api import SANDBOX_API, PROD_API
     b.api.base = SANDBOX_API if env == "sandbox" else PROD_API
-    creds_touched = any(k in changed for k in ("qbot.app_id", "qbot.app_secret"))
+    creds_touched = any(k in changed for k in (SETTINGS_PREFIX + "app_id", SETTINGS_PREFIX + "app_secret"))
     if creds_touched or not (b.api.app_id and b.api.app_secret):
         before = (b.api.app_id, b.api.app_secret)
         b.refresh_credentials_after_config(changed if creds_touched else {})

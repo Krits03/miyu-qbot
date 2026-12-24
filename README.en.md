@@ -15,7 +15,7 @@ Unlike the official `im` package (OneBot v11, personal account + NapCat), `miyu-
 - **Miyu venue bridge**: each QQ group / private chat maps to one newly created Miyu chat session (created via `venue.session` on the first message, reused afterwards so chat records are stored in that session; recovered from `venue.sessions` on restart and recreated if deleted). Messages go through `session.send` with `as` / `venue`, `events` are subscribed, and `message.assistant` is forwarded back to QQ with `venue.delivered` logged.
 - **Rich media upload**: URL upload, direct binary upload (<= 5 MiB) and chunked upload (prepare -> presigned PUT -> part_finish -> merge), with group/private isolation; AI images from Miyu sessions are forwarded via `blob.get`.
 - **Plugins**: drop `.py` files into `MIYU_CONFIG_DIR/plugins/` to intercept messages, handle events, and register Miyu tools; hot reload supported.
-- **QR scan-to-bind**: scan with mobile QQ to obtain AppID/AppSecret automatically; one-click QR pairing in the web UI (sidebar card / home hint), `miyu qbot pair` in a terminal, or tools for the AI; pure-stdlib AES-256-GCM and QR generation, credentials saved as `0600` in `MIYU_CONFIG_DIR/credentials.json`.
+- **QR scan-to-bind**: scan with mobile QQ to obtain AppID/AppSecret automatically; pure-stdlib AES-256-GCM and QR generation, credentials saved as `0600` in `MIYU_CONFIG_DIR/credentials.json`.
 - Built-in tools: `qbot_status`, `qbot_send`, `qbot_send_media`, `qbot_pair`, `qbot_pair_status`, `qbot_reload_plugins`.
 
 ## Install
@@ -27,27 +27,25 @@ miyu pkg info ./miyu-qbot
 miyu pkg install ./miyu-qbot
 ```
 
-Then fill in settings for `miyu-qbot`: `qbot.app_id`, `qbot.app_secret` (secret reference), `qbot.env` (`prod` / `sandbox`), `qbot.intents` (default `1107296259`), `qbot.sandbox`, and optional `qbot.allowed` allowlist. The gateway starts automatically when credentials arrive via `extension.config`. Logs: `~/.miyu/var/log/miyu-qbot/stderr`.
+Then fill in settings for `miyu-qbot`: `miyu-qbot.app_id`, `miyu-qbot.app_secret` (secret reference), `miyu-qbot.env` (`prod` / `sandbox`), `miyu-qbot.intents` (default `1107296259`), `miyu-qbot.sandbox`, and optional `miyu-qbot.allowed` allowlist. The gateway starts automatically when credentials arrive via `extension.config`. Logs: `~/.miyu/var/log/miyu-qbot/stderr`.
 
 By default, groups only deliver `@bot` messages (`GROUP_AT_MESSAGE_CREATE`). Full group messages require enabling "receive all messages" on the platform and group owner authorization.
 
 ## QR onboarding
 
-Run `miyu qbot pair` in a terminal to print a QR code and connect URL, then scan with mobile QQ — credentials are saved to `MIYU_CONFIG_DIR/credentials.json` and loaded automatically. Alternatively use the `qbot_pair` tool (returns QR SVG + URL) and `qbot_pair_status` (`qr: true`, or `cancel: true`).
-
-**Web UI (recommended)**: once the package is enabled, the Miyu web interface shows a **QQ bot QR authorization** card in the right sidebar (start pairing, view the QR code and link, copy the link, cancel, re-authorize, and see AppID / credential source / transport / connection status) plus a home hint while unbound and an entry in the left sidebar's More menu. The page calls the extension methods `pair.start` / `pair.status` / `pair.cancel` / `account.status` through `package.call`; the QR SVG is rendered locally by the extension. After scanning, the AppID is written back to Settings, the AppSecret stays in `credentials.json`, and the gateway starts automatically. Settings take precedence over saved credentials. The protocol uses `q.qq.com/lite/create_bind_task` + `poll_bind_result` with a local 32-byte AES-256-GCM key to decrypt `bot_encrypt_secret`; IP allowlist and intents still need platform configuration.
+Run `miyu qbot pair` in a terminal to print a QR code and connect URL, then scan with mobile QQ — credentials are saved to `MIYU_CONFIG_DIR/credentials.json` and loaded automatically. Alternatively use the `qbot_pair` tool (returns QR SVG + URL) and `qbot_pair_status` (`qr: true`, or `cancel: true`). Settings take precedence over saved credentials. The protocol uses `q.qq.com/lite/create_bind_task` + `poll_bind_result` with a local 32-byte AES-256-GCM key to decrypt `bot_encrypt_secret`; IP allowlist and intents still need platform configuration.
 
 ## Webhook mode
 
-Set `qbot.transport = "webhook"` and configure `qbot.webhook_host` (default `0.0.0.0`), `qbot.webhook_port` (default `8080`; QQ allows 80/443/8080/8443), and `qbot.webhook_path` (default `/qbot/webhook`), then restart the extension. Point the QQ Open Platform callback URL at the HTTPS endpoint, e.g. `https://bot.example.com/qbot/webhook`.
+Set `miyu-qbot.transport = "webhook"` and configure `miyu-qbot.webhook_host` (default `0.0.0.0`), `miyu-qbot.webhook_port` (default `8080`; QQ allows 80/443/8080/8443), and `miyu-qbot.webhook_path` (default `/qbot/webhook`), then restart the extension. Point the QQ Open Platform callback URL at the HTTPS endpoint, e.g. `https://bot.example.com/qbot/webhook`.
 
-Either terminate TLS with a reverse proxy (leave `qbot.webhook_cert`/`qbot.webhook_key` empty), or set both to PEM paths so the extension serves HTTPS directly.
+Either terminate TLS with a reverse proxy (leave `miyu-qbot.webhook_cert`/`miyu-qbot.webhook_key` empty), or set both to PEM paths so the extension serves HTTPS directly.
 
 `bin/qbot/webhook.py` verifies `X-Signature-Ed25519` over `timestamp + body` with a pure-stdlib Ed25519 implementation (RFC 8032 vectors) keyed by the seed derived from AppSecret. It answers `op=13` callback validation with `plain_token` + `signature` (`Ed25519(event_ts + plain_token)`), ACKs `op=0` with `{"op":12,"d":0}` while dispatching events asynchronously in order (dedup by event `id`), and replies to `op=1` with `{"op":11,"d":seq}`. Invalid, tampered or unsigned requests get `401`. `qbot_status` reports `transport` and webhook listener state.
 
 ## Rich media
 
-`qbot.api.QQApi` provides `upload_url`, `upload_data` (base64, <= 5 MiB), `upload_chunked` (prepare + presigned PUT + part_finish + merge), the unified `upload_media` (auto-selects direct vs chunked; `data` accepts bytes, base64 or a local file path), and `send_media` (`msg_type=7`). `kind` is `group` or `user`; `file_info` is scoped to that scene and cannot be reused across group/private. `file_type` is guessed from the filename when omitted (1 image, 2 video, 3 voice, 4 file). The built-in `qbot_send_media` tool and `api.send_media` / `api.upload` plugin helpers wrap these; AI image blocks are read via `blob.get` and forwarded automatically.
+`miyu-qbot.api.QQApi` provides `upload_url`, `upload_data` (base64, <= 5 MiB), `upload_chunked` (prepare + presigned PUT + part_finish + merge), the unified `upload_media` (auto-selects direct vs chunked; `data` accepts bytes, base64 or a local file path), and `send_media` (`msg_type=7`). `kind` is `group` or `user`; `file_info` is scoped to that scene and cannot be reused across group/private. `file_type` is guessed from the filename when omitted (1 image, 2 video, 3 voice, 4 file). The built-in `qbot_send_media` tool and `api.send_media` / `api.upload` plugin helpers wrap these; AI image blocks are read via `blob.get` and forwarded automatically.
 
 ## Plugins
 

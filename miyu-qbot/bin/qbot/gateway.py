@@ -83,6 +83,12 @@ class WebSocket:
                 pass
             self.sock = None
 
+    def set_timeout(self, seconds):
+        """Change the socket read timeout after the handshake."""
+        self.timeout = seconds
+        if self.sock is not None:
+            self.sock.settimeout(seconds)
+
     def _read_exact(self, count):
         while len(self._buf) < count:
             chunk = self.sock.recv(max(4096, count - len(self._buf)))
@@ -183,9 +189,19 @@ class GatewayClient:
                 self.log("heartbeat failed: {}".format(error))
                 break
 
+    def _read_timeout(self):
+        """Socket read timeout: at least two heartbeat intervals plus slack.
+
+        The socket timeout used for the handshake (20 s) is shorter than the
+        45 s heartbeat interval, which made recv() time out and reconnect
+        every 20 seconds while the connection was healthy.
+        """
+        return max(self.heartbeat_interval * 2.0 + 15.0, 60.0)
+
     def run(self):
         delay = 1.0
         while not self._stop.is_set():
+            ws = None
             try:
                 info = self.api.gateway()
                 url = info.get("url")
@@ -209,11 +225,11 @@ class GatewayClient:
                     self._handle(message, ws)
             except Exception as error:
                 self.log("gateway error: {}".format(error))
-                self._ws = None
             finally:
-                if self._ws is not None:
-                    self._ws.close()
+                if self._ws is ws:
                     self._ws = None
+                if ws is not None:
+                    ws.close()
             if self._stop.is_set():
                 break
             self._stop.wait(delay)
@@ -260,6 +276,9 @@ class GatewayClient:
                     self.on_ready(data)
                 self.ready.set()
                 self.log("gateway {} (bot {})".format(message["t"], self.bot_id))
+                # The handshake used a short timeout; the read loop must be
+                # patient enough for heartbeat intervals.
+                ws.set_timeout(self._read_timeout())
                 return
             if op == 9:  # Invalid Session
                 self.session_id = None

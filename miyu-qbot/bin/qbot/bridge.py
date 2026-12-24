@@ -1,13 +1,14 @@
 """Bridge between QQ official bot gateway events and Miyu venue sessions."""
 
 import base64
+import hashlib
 import json
 import os
 import re
 import threading
 import time
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from .api import ApiError, QQApi, PROD_API, SANDBOX_API
 from .gateway import GatewayClient
@@ -16,11 +17,74 @@ from .plugins import PluginManager
 from .webhook import WebhookServer
 
 PLATFORM = "qbot"
+# Settings keys are "<package id>.<setting name>": the manifest declares no
+# custom `prefix`, so the core hands them over as `miyu-qbot.*`.
+SETTINGS_PREFIX = "miyu-qbot."
 MAX_CHUNK = 1500
 MAX_DEDUP = 5000
 MAX_REPLY_SEQ = 5
+CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 
 INTENTS_DEFAULT = 1107296259  # GUILDS | GUILD_MEMBERS | GROUP_AND_C2C_EVENT | PUBLIC_GUILD_MESSAGES
+
+
+def clean_words(value, limit=64):
+    """Trim, drop control characters and cap length; return None when empty."""
+    if value is None:
+        return None
+    text = CONTROL_CHARS.sub("", str(value)).strip()
+    if not text:
+        return None
+    return text[:limit]
+
+
+def platform_id(value, limit=128):
+    """Return a venue platform id (non-empty, no control chars, <= limit).
+
+    Long values (for example QQ attachment URLs) are replaced by a stable
+    short hash, since the core rejects ids over 128 characters.
+    """
+    if value is None:
+        return None
+    text = CONTROL_CHARS.sub("", str(value)).strip()
+    if not text:
+        return None
+    if len(text) > limit:
+        return "qqmedia:" + hashlib.sha1(text.encode("utf-8")).hexdigest()[:40]
+    return text
+
+
+def qq_timestamp(value):
+    """Convert a QQ timestamp to Miyu's 24-char UTC form (2026-09-25T07:04:05.123Z).
+
+    QQ gateway payloads carry ISO 8601 strings such as
+    `2026-12-25T01:39:22+08:00`; the core's `venue.sent` only accepts the
+    24-character UTC format and answers `bad_params` otherwise.
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if seconds > 1e11:
+            seconds /= 1000.0
+        try:
+            dt = datetime.fromtimestamp(seconds, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if text.endswith("Z") or text.endswith("z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + "{:03d}Z".format(dt.microsecond // 1000)
 
 
 class Bridge:
@@ -29,9 +93,9 @@ class Bridge:
         self.config = dict(config or {})
         self.log = log or (lambda msg: None)
         self.api = QQApi(
-            self.config.get("qbot.app_id", ""),
-            self.config.get("qbot.app_secret", ""),
-            self.config.get("qbot.env", "prod"),
+            self.config.get(SETTINGS_PREFIX + "app_id", ""),
+            self.config.get(SETTINGS_PREFIX + "app_secret", ""),
+            self.config.get(SETTINGS_PREFIX + "env", "prod"),
             log=self.log,
         )
         self.plugins = PluginManager(self)
@@ -70,13 +134,13 @@ class Bridge:
         self.api._expires_at = 0.0
         # Mirror the AppID into the settings screen (non-secret, best effort);
         # the AppSecret stays in credentials.json.
-        self.config["qbot.app_id"] = str(result["app_id"])
+        self.config[SETTINGS_PREFIX + "app_id"] = str(result["app_id"])
         try:
             self._core("config.set", {"changes": [
-                {"key": "qbot.app_id", "value": str(result["app_id"])}
+                {"key": SETTINGS_PREFIX + "app_id", "value": str(result["app_id"])}
             ]}, timeout=10.0)
         except Exception as error:
-            self.log("could not write qbot.app_id to settings: {}".format(error))
+            self.log("could not write {}app_id to settings: {}".format(SETTINGS_PREFIX, error))
         # Hold the lock across stop + start so a concurrent extension.config
         # push cannot start a second transport in between.
         with self._lock:
@@ -110,53 +174,8 @@ class Bridge:
             threading.Thread(target=watch, name="qbot-pair-watch", daemon=True).start()
         return info
 
-    def cancel_pair(self):
-        """Cancel the active pairing session, if any."""
-        if self.pair_session is not None:
-            return self.pair_session.cancel()
-        return {"state": "idle", "message": "no pairing"}
-
-    def pair_info(self, include_qr=True):
-        """Pairing state for the web page and tools, including the account summary."""
-        session = self.pair_session
-        if session is None:
-            info = {"state": "idle", "message": "", "url": None, "task_id": None, "app_id": None,
-                    "active": False}
-        else:
-            info = session.info(include_qr=include_qr)
-            # The web card only needs the SVG; keep web polls small.
-            info.pop("qr_ascii", None)
-        info["account"] = self.account_info()
-        return info
-
-    def account_info(self):
-        """Summary of the bound bot credentials and connection state (no secret)."""
-        settings_id = str(self.setting("app_id", "") or "")
-        settings_secret = str(self.setting("app_secret", "") or "")
-        saved = load_credentials()
-        if saved and (not (settings_id and settings_secret) or str(saved.get("app_id")) == settings_id):
-            source = "paired"
-        elif settings_id and settings_secret:
-            source = "settings"
-        elif settings_id:
-            source = "partial"
-        else:
-            source = "none"
-        gateway = self.gateway
-        webhook = self.webhook
-        return {
-            "configured": bool(self.api.app_id and self.api.app_secret),
-            "source": source,
-            "app_id": str(self.api.app_id or ""),
-            "connected": bool(gateway and gateway.ready.is_set()) or bool(
-                webhook and webhook.status().get("running")),
-            "transport": self.transport(),
-            "env": self.api.env,
-            "bound_at": (saved or {}).get("bound_at") if source == "paired" else None,
-        }
-
     def refresh_credentials_after_config(self, changed=None):
-        """Re-read credentials after a qbot.app_id / qbot.app_secret change.
+        """Re-read credentials after a miyu-qbot.app_id / .app_secret change.
 
         QR pairing mirrors only the AppID into settings, so a saved credential
         for that same AppID keeps its paired AppSecret instead of an older
@@ -166,11 +185,11 @@ class Bridge:
         settings_id = str(self.setting("app_id", "") or "")
         settings_secret = str(self.setting("app_secret", "") or "")
         saved = load_credentials()
-        if "qbot.app_secret" in changed and str(changed.get("qbot.app_secret") or ""):
+        if SETTINGS_PREFIX + "app_secret" in changed and str(changed.get(SETTINGS_PREFIX + "app_secret") or ""):
             # The secret was edited explicitly: settings win.
             self.api.app_id, self.api.app_secret = settings_id, settings_secret
             return "settings"
-        changed_id = changed.get("qbot.app_id")
+        changed_id = changed.get(SETTINGS_PREFIX + "app_id")
         if changed_id and saved and str(saved.get("app_id")) == str(changed_id):
             self.api.app_id, self.api.app_secret = saved["app_id"], saved["app_secret"]
             return "paired"
@@ -186,7 +205,7 @@ class Bridge:
     # Config helpers ----------------------------------------------------
 
     def setting(self, key, default=None):
-        return self.config.get("qbot." + key, default)
+        return self.config.get(SETTINGS_PREFIX + key, default)
 
     @property
     def allowed(self):
@@ -213,7 +232,7 @@ class Bridge:
             self._started = True
         self._load_plugins()
         if not self.api.app_id or not self.api.app_secret:
-            self.log("not starting: set qbot.app_id and qbot.app_secret first")
+            self.log("not starting: set {}app_id and {}app_secret first".format(SETTINGS_PREFIX, SETTINGS_PREFIX))
             self._started = False
             return False
         try:
@@ -429,6 +448,10 @@ class Bridge:
         venue, kind, peer, text, msg_id, sender, raw = mapped
         if not self.is_allowed(venue):
             return
+        msg_id = clean_words(msg_id, 128)
+        if not msg_id:
+            self.log("dropping {} without a platform message id".format(event))
+            return
         # Dedup by platform message id (+ sequence if present)
         key = "{}#{}#{}".format(venue, msg_id, raw.get("msg_seq") or "")
         with self._lock:
@@ -496,11 +519,13 @@ class Bridge:
                 self.log("session.send failed for {}: {}".format(venue, error))
 
     def _venue_body(self, event, raw, sender, message):
-        body = {
-            "msg": str(raw.get("id") or ""),
-            "name": (sender.get("name") or "")[:64],
-            "sent": raw.get("timestamp"),
-        }
+        body = {"msg": platform_id(raw.get("id"), 128) or ""}
+        name = clean_words(sender.get("name"), 64)
+        if name:
+            body["name"] = name
+        sent = qq_timestamp(raw.get("timestamp"))
+        if sent:
+            body["sent"] = sent
         if event in ("GROUP_AT_MESSAGE_CREATE", "AT_MESSAGE_CREATE"):
             body["mentions_me"] = True
         elif event in ("GROUP_MESSAGE_CREATE", "MESSAGE_CREATE"):
@@ -509,15 +534,33 @@ class Bridge:
                 (m.get("is_you") or (self.gateway and m.get("id") == self.gateway.bot_id))
                 for m in mentions
             )
-            body["mentions"] = ["qbot:" + str(m.get("member_openid") or m.get("id")) for m in mentions]
+            people = []
+            for m in mentions:
+                who = platform_id(m.get("member_openid") or m.get("id"), 100)
+                if who:
+                    people.append("qbot:" + who)
+            if people:
+                body["mentions"] = people
         media = []
         for item in raw.get("attachments") or []:
             content_type = str(item.get("content_type") or "")
             kind = ("image" if content_type.startswith("image/") else
                     "voice" if content_type.startswith("voice") or content_type == "voice" else
                     "video" if content_type.startswith("video/") else "file")
-            media.append({"kind": kind, "id": item.get("url") or item.get("filename") or "",
-                          "name": item.get("filename"), "size": item.get("size"), "shown": True})
+            media_id = platform_id(item.get("url") or item.get("filename"), 128)
+            if not media_id:
+                continue
+            entry = {"kind": kind, "id": media_id, "shown": True}
+            file_name = clean_words(item.get("filename"), 200)
+            if file_name:
+                entry["name"] = file_name
+            try:
+                size = int(item.get("size"))
+            except (TypeError, ValueError):
+                size = None
+            if size is not None and size >= 0:
+                entry["size"] = size
+            media.append(entry)
         if media:
             body["media"] = media
         return body
