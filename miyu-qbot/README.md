@@ -6,7 +6,8 @@
 
 ## 功能
 
-- **QQ 官方 API v2**：`Access Token` 自动获取与刷新、WebSocket 网关（Hello / Identify / Heartbeat / Resume 自动重连）、单聊 / 群聊 / 频道消息收发、被动回复 `msg_id` + `msg_seq` 去重与拆条。
+- **QQ 官方 API v2**：`Access Token` 自动获取与刷新、单聊 / 群聊 / 频道消息收发、被动回复 `msg_id` + `msg_seq` 去重与拆条。
+- **两种传输方式**：WebSocket 网关（Hello / Identify / Heartbeat / Resume 自动重连）或 HTTP **Webhook 回调**（Ed25519 验签、`op=13` 回调地址校验、`op=0` 事件 ACK、`op=1` 心跳回包、事件去重）。
 - **Miyu 场所会话桥接**：收到 QQ 消息 → `venue.session` 找到/创建会话 → `session.send` 带 `as` / `venue` 交给 AI → 订阅 `events` 流 → 把 `message.assistant` 发回 QQ 并记 `venue.delivered`。
 - **富媒体上传与发送**：支持 URL 上传、二进制直传（≤5 MiB）、分片上传（预上传 → PUT 分片 → 分片完成 → 合并）三种方式，单聊/群聊隔离；自动把 Miyu 会话里 AI 发出的图片（`blob.get`）转传为 QQ 富媒体消息。
 - **插件开发**：把 `.py` 文件放进 `MIYU_CONFIG_DIR/plugins/`，可拦截消息、处理事件、注册 Miyu 工具，支持热重载。
@@ -32,6 +33,11 @@ miyu pkg install ./miyu-qbot     # 批准 act_for_external / sessions.drive / ev
 | `qbot.intents` | 网关事件订阅位掩码，默认 `1107296259`（`GUILDS \| GUILD_MEMBERS \| GROUP_AND_C2C_EVENT \| PUBLIC_GUILD_MESSAGES`） |
 | `qbot.sandbox` | 是否保持 Miyu 场所会话沙盒，默认 `false` |
 | `qbot.allowed` | 可选，`group_openid` / `user_openid` 白名单，逗号分隔，留空不限制 |
+| `qbot.transport` | `websocket`（默认）或 `webhook` |
+| `qbot.webhook_host` | Webhook 监听地址，默认 `0.0.0.0` |
+| `qbot.webhook_port` | Webhook 监听端口，默认 `8080`（QQ 平台只允许 80 / 443 / 8080 / 8443） |
+| `qbot.webhook_path` | 回调路径，默认 `/qbot/webhook` |
+| `qbot.webhook_cert` / `qbot.webhook_key` | 可选，直接提供 HTTPS 时填 PEM 证书与私钥路径；走反向代理时留空 |
 
 密钥也可以在配置文件里引用密钥文件：
 
@@ -62,6 +68,31 @@ miyu qbot pair
 凭据优先级：设置页的 `qbot.app_id` / `qbot.app_secret` > `credentials.json`。扫码只取得凭据，IP 白名单、intents 与主动消息等权限仍需在开放平台配置；二维码约 10 分钟有效，过期自动刷新（最多 3 次）。协议基于 QQBot Connector 1.2.0 的 `q.qq.com/lite/create_bind_task` 与 `poll_bind_result`，本地用 32 字节随机 AES-256-GCM 密钥解密 `bot_encrypt_secret`，密钥不出现在日志与二维码中。
 
 **权限提醒**：群里默认只收到 `@机器人` 的消息（`GROUP_AT_MESSAGE_CREATE`）；要接收全量群消息（`GROUP_MESSAGE_CREATE`），需在开放平台开启「接收所有消息」并由群主授权。
+
+## Webhook 回调模式
+
+除了默认的 WebSocket 网关，也支持 QQ 开放平台的 HTTP 回调（Webhook）推送。在设置里把 `qbot.transport` 改为 `webhook`，重启扩展（或重载核心）：
+
+```toml
+qbot.transport = "webhook"
+qbot.webhook_host = "0.0.0.0"
+qbot.webhook_port = 8080
+qbot.webhook_path = "/qbot/webhook"
+```
+
+1. 把回调地址填到 QQ 开放平台「开发设置 → 回调地址」，例如 `https://bot.example.com/qbot/webhook`。平台只允许 `80` / `443` / `8080` / `8443` 端口，且必须是 HTTPS。
+2. 两种部署方式任选其一：
+   - **反向代理**：Nginx / Caddy 等把 HTTPS 终止后转发到 `http://127.0.0.1:8080/qbot/webhook`（`webhook_cert` / `webhook_key` 留空）；
+   - **直接 HTTPS**：`qbot.webhook_cert`、`qbot.webhook_key` 填 PEM 证书和私钥路径，扩展用标准库 `ssl` 直接监听 HTTPS。
+3. 平台会把回调地址校验请求（`op=13`）发到该地址，扩展返回 `plain_token` 与 Ed25519 签名 `signature`；校验通过后，事件以 `op=0` 推送，扩展处理并回 `{"op":12,"d":0}`。
+
+实现细节（`bin/qbot/webhook.py` + `crypto.py`）：
+
+- **签名校验**：每个请求校验 `X-Signature-Ed25519`（hex）与 `X-Signature-Timestamp`，验签消息为 `timestamp + body`；签名私钥种子由 `AppSecret` 重复填充到 32 字节生成；纯标准库 Ed25519 实现，已通过 RFC 8032 测试向量，签名不匹配 / 被篡改 / 缺头一律返回 `401`。
+- **回调校验**：`op=13` → `{"plain_token", "signature"}`，签名为 `Ed25519(event_ts + plain_token)` 的 hex。
+- **事件 ACK**：`op=0` 立刻返回 `{"op":12,"d":0}`，事件放进队列由后台线程顺序交给 Miyu 会话桥，不阻塞平台回调；事件 `id` 去重避免平台重投造成重复回复。
+- **心跳**：`op=1` 回 `{"op":11,"d":seq}`。
+- `qbot_status` 会显示 `transport` 与 `webhook` 监听状态（`running/host/port/path/tls/url`）。
 
 ## 富媒体（图片 / 视频 / 语音 / 文件）
 
@@ -136,7 +167,8 @@ miyu-qbot/
 │       ├── bridge.py     # Miyu 场所会话桥接
 │       ├── plugins.py    # 插件加载器
 │       ├── onboard.py    # 扫码授权接入（create_bind_task / poll_bind_result）
-│       ├── crypto.py     # 纯标准库 AES-256-GCM 解密
+│       ├── webhook.py    # Webhook HTTP 回调服务器（Ed25519 验签 / op=13 / ACK）
+│       ├── crypto.py     # 纯标准库 AES-256-GCM 与 Ed25519
 │       └── qrcode.py     # 纯标准库 QR 码生成（ASCII / SVG）
 └── plugins/
     └── hello.py          # 示例插件

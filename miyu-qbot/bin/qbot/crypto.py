@@ -175,3 +175,157 @@ def decrypt_bot_secret(encrypted_base64, key_base64):
     if len(raw) < 28:
         raise ValueError("invalid bot_encrypt_secret length")
     return aes_gcm_decrypt(base64.b64decode(key_base64), raw[:12], raw[12:]).decode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Ed25519 (RFC 8032), pure Python. Used for QQ webhook callback signatures.
+# ---------------------------------------------------------------------------
+
+import hashlib as _hashlib  # noqa: E402
+
+_ED_P = 2 ** 255 - 19
+_ED_L = 2 ** 252 + 27742317777372353535851937790883648493
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_xrecover(y):
+    xx = (y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P) % _ED_P
+    x = pow(xx, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - xx) % _ED_P != 0:
+        x = (x * _ED_I) % _ED_P
+    if x % 2 != 0:
+        x = _ED_P - x
+    return x
+
+
+_ED_BY = 4 * pow(5, _ED_P - 2, _ED_P) % _ED_P
+_ED_BX = _ed_xrecover(_ED_BY)
+_ED_B = (_ED_BX % _ED_P, _ED_BY, 1, _ED_BX * _ED_BY % _ED_P)
+_ED_NEUTRAL = (0, 1, 1, 0)
+
+
+def _ed_add(p1, p2):
+    x1, y1, z1, t1 = p1
+    x2, y2, z2, t2 = p2
+    a = (y1 - x1) * (y2 - x2) % _ED_P
+    b = (y1 + x1) * (y2 + x2) % _ED_P
+    c = t1 * 2 * _ED_D * t2 % _ED_P
+    d = z1 * 2 * z2 % _ED_P
+    e = b - a
+    f = d - c
+    g = d + c
+    h = b + a
+    return (e * f % _ED_P, g * h % _ED_P, f * g % _ED_P, e * h % _ED_P)
+
+
+def _ed_scalarmult(point, scalar):
+    result = _ED_NEUTRAL
+    base = point
+    while scalar > 0:
+        if scalar & 1:
+            result = _ed_add(result, base)
+        base = _ed_add(base, base)
+        scalar >>= 1
+    return result
+
+
+def _ed_encode(point):
+    x, y, z, _ = point
+    zi = pow(z, _ED_P - 2, _ED_P)
+    x = x * zi % _ED_P
+    y = y * zi % _ED_P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _ed_decode(data):
+    if len(data) != 32:
+        raise ValueError("Ed25519 point must be 32 bytes")
+    y = int.from_bytes(data, "little") & ((1 << 255) - 1)
+    sign = data[31] >> 7
+    if y >= _ED_P:
+        raise ValueError("invalid Ed25519 point")
+    x = _ed_xrecover(y)
+    if (x & 1) != sign:
+        x = _ED_P - x
+    if (-x * x + y * y - 1 - _ED_D * x * x * y * y) % _ED_P != 0:
+        raise ValueError("point not on curve")
+    return (x, y, 1, x * y % _ED_P)
+
+
+def _ed_clamp(digest):
+    a = int.from_bytes(digest, "little")
+    a &= (1 << 254) - 8
+    a |= (1 << 254)
+    return a
+
+
+def ed25519_public_key(seed):
+    """Derive the 32-byte public key from a 32-byte seed."""
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    h = _hashlib.sha512(seed).digest()
+    return _ed_encode(_ed_scalarmult(_ED_B, _ed_clamp(h[:32])))
+
+
+def ed25519_sign(seed, message):
+    """Return a 64-byte Ed25519 signature. `seed` is 32 bytes."""
+    if len(seed) != 32:
+        raise ValueError("Ed25519 seed must be 32 bytes")
+    h = _hashlib.sha512(seed).digest()
+    a = _ed_clamp(h[:32])
+    prefix = h[32:]
+    pub = _ed_encode(_ed_scalarmult(_ED_B, a))
+    r = int.from_bytes(_hashlib.sha512(prefix + message).digest(), "little") % _ED_L
+    r_enc = _ed_encode(_ed_scalarmult(_ED_B, r))
+    k = int.from_bytes(_hashlib.sha512(r_enc + pub + message).digest(), "little") % _ED_L
+    s = (r + k * a) % _ED_L
+    return r_enc + s.to_bytes(32, "little")
+
+
+def ed25519_verify(public_key, message, signature):
+    """Verify a 64-byte Ed25519 signature against a 32-byte public key."""
+    if len(public_key) != 32 or len(signature) != 64:
+        return False
+    try:
+        a_pt = _ed_decode(public_key)
+        r_pt = _ed_decode(signature[:32])
+    except ValueError:
+        return False
+    s = int.from_bytes(signature[32:], "little")
+    if s >= _ED_L:
+        return False
+    k = int.from_bytes(_hashlib.sha512(signature[:32] + public_key + message).digest(), "little") % _ED_L
+    lhs = _ed_encode(_ed_scalarmult(_ED_B, s))
+    rhs = _ed_encode(_ed_add(r_pt, _ed_scalarmult(a_pt, k)))
+    return lhs == rhs
+
+
+def webhook_seed(secret):
+    """QQ webhook signing seed: repeat the AppSecret until 32 bytes, then truncate."""
+    raw = secret.encode("utf-8") if isinstance(secret, str) else bytes(secret)
+    if not raw:
+        raise ValueError("empty secret")
+    out = raw
+    while len(out) < 32:
+        out = out * 2
+    return out[:32]
+
+
+def webhook_sign(secret, message):
+    """Sign `message` for QQ webhook callbacks; returns lowercase hex."""
+    return ed25519_sign(webhook_seed(secret), message).hex()
+
+
+def webhook_verify(secret, timestamp, body, signature_hex):
+    """Verify X-Signature-Ed25519 over `timestamp + body`."""
+    try:
+        public = ed25519_public_key(webhook_seed(secret))
+        signature = bytes.fromhex(signature_hex)
+    except (ValueError, TypeError):
+        return False
+    if isinstance(timestamp, str):
+        timestamp = timestamp.encode("utf-8")
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    return ed25519_verify(public, timestamp + body, signature)

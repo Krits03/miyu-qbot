@@ -13,6 +13,7 @@ from .api import ApiError, QQApi, PROD_API, SANDBOX_API
 from .gateway import GatewayClient
 from .onboard import PairSession, load_credentials
 from .plugins import PluginManager
+from .webhook import WebhookServer
 
 PLATFORM = "qbot"
 MAX_CHUNK = 1500
@@ -35,6 +36,7 @@ class Bridge:
         )
         self.plugins = PluginManager(self)
         self.gateway = None
+        self.webhook = None
         self._lock = threading.RLock()
         self._sessions = {}        # venue -> session id
         self._subscribed = {}      # session id -> last seq seen
@@ -110,14 +112,18 @@ class Bridge:
 
     # Startup -----------------------------------------------------------
 
+    def transport(self):
+        value = str(self.setting("transport", "websocket") or "websocket").lower()
+        return value if value in ("websocket", "webhook") else "websocket"
+
     def start(self):
         with self._lock:
             if self._started:
-                return bool(self.gateway)
+                return bool(self.gateway or self.webhook)
             self._started = True
         self._load_plugins()
         if not self.api.app_id or not self.api.app_secret:
-            self.log("not starting gateway: set qbot.app_id and qbot.app_secret first")
+            self.log("not starting: set qbot.app_id and qbot.app_secret first")
             self._started = False
             return False
         try:
@@ -126,6 +132,11 @@ class Bridge:
             self.log("cannot obtain access_token: {}".format(error))
             self._started = False
             return False
+        if self.transport() == "webhook":
+            return self._start_webhook()
+        return self._start_websocket()
+
+    def _start_websocket(self):
         intents = self.setting("intents", INTENTS_DEFAULT)
         try:
             intents = int(intents)
@@ -137,9 +148,34 @@ class Bridge:
         threading.Thread(target=self.gateway.run, name="qbot-gateway", daemon=True).start()
         return True
 
+    def _start_webhook(self):
+        host = str(self.setting("webhook_host", "0.0.0.0") or "0.0.0.0")
+        try:
+            port = int(self.setting("webhook_port", 8080) or 8080)
+        except (TypeError, ValueError):
+            port = 8080
+        path = str(self.setting("webhook_path", "/qbot/webhook") or "/qbot/webhook")
+        cert = self.setting("webhook_cert") or None
+        key = self.setting("webhook_key") or None
+        try:
+            self.webhook = WebhookServer(
+                self.api.app_secret, host, port, path, self.on_dispatch,
+                log=self.log, certfile=cert, keyfile=key, on_ready=lambda: self.on_ready({}),
+            ).start()
+        except Exception as error:
+            self.log("webhook start failed: {}".format(error))
+            self.webhook = None
+            self._started = False
+            return False
+        return True
+
     def stop(self):
         if self.gateway:
             self.gateway.stop()
+            self.gateway = None
+        if self.webhook:
+            self.webhook.stop()
+            self.webhook = None
         self.plugins.unload()
         self._started = False
 
@@ -259,7 +295,8 @@ class Bridge:
     # Incoming ----------------------------------------------------------
 
     def on_ready(self, data):
-        self.log("bot ready, id={}, loading existing venue sessions".format(self.gateway.bot_id))
+        bot_id = self.gateway.bot_id if self.gateway else None
+        self.log("{} ready, id={}, loading existing venue sessions".format(self.transport(), bot_id))
         threading.Thread(target=self.subscribe_existing, daemon=True).start()
 
     def on_dispatch(self, event, data, message):

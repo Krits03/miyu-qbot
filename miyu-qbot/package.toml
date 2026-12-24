@@ -65,3 +65,50 @@ max = 1000
 applies = "now"
 name = { en = "Allowed openids", zh = "允许的 openid" }
 description = { en = "Comma-separated group_openid / user_openid allowlist; empty allows all.", zh = "逗号分隔的 group_openid / user_openid 白名单；留空表示不限制。" }
+
+[settings.transport]
+type = "option"
+choices = ["websocket", "webhook"]
+default = "websocket"
+applies = "restart"
+name = { en = "Transport", zh = "传输方式" }
+description = { en = "WebSocket gateway or HTTP Webhook callback.", zh = "WebSocket 网关或 HTTP Webhook 回调。" }
+
+[settings.webhook_host]
+type = "text"
+max = 64
+default = "0.0.0.0"
+applies = "restart"
+name = { en = "Webhook listen host", zh = "Webhook 监听地址" }
+description = { en = "Address the webhook server binds to.", zh = "Webhook 服务器绑定的地址。" }
+
+[settings.webhook_port]
+type = "int"
+min = 1
+max = 65535
+default = 8080
+applies = "restart"
+name = { en = "Webhook listen port", zh = "Webhook 监听端口" }
+description = { en = "Port for webhook callbacks; QQ allows 80, 443, 8080, 8443.", zh = "Webhook 回调端口；QQ 平台只允许 80、443、8080、8443。" }
+
+[settings.webhook_path]
+type = "text"
+max = 200
+default = "/qbot/webhook"
+applies = "restart"
+name = { en = "Webhook path", zh = "Webhook 路径" }
+description = { en = "URL path of the callback endpoint.", zh = "回调地址的路径。" }
+
+[settings.webhook_cert]
+type = "text"
+max = 500
+applies = "restart"
+name = { en = "TLS certificate path", zh = "TLS 证书路径" }
+description = { en = "Optional PEM certificate for serving HTTPS directly; leave empty behind a TLS reverse proxy.", zh = "直接提供 HTTPS 时使用的 PEM 证书路径；由反向代理提供 TLS 时留空。" }
+
+[settings.webhook_key]
+type = "text"
+max = 500
+applies = "restart"
+name = { en = "TLS key path", zh = "TLS 私钥路径" }
+description = { en = "Optional PEM private key paired with the certificate.", zh = "与证书配对的 PEM 私钥路径。" }

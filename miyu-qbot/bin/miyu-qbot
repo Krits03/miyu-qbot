@@ -51,12 +51,15 @@ def get_bridge():
 def tool_status(args, call):
     b = get_bridge()
     gw = b.gateway
+    wh = b.webhook
     status = {
         "app_id": b.api.app_id,
         "env": b.api.env,
-        "connected": bool(gw and gw.ready.is_set()),
+        "transport": b.transport(),
+        "connected": bool(gw and gw.ready.is_set()) or bool(wh and wh.status().get("running")),
         "bot_id": gw.bot_id if gw else None,
         "session_id": getattr(gw, "session_id", None),
+        "webhook": wh.status() if wh else None,
         "venues": sorted(b._sessions.keys()),
         "plugins": [p["name"] for p in b.plugins.plugins],
     }

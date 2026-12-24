@@ -10,7 +10,8 @@ Unlike the official `im` package (OneBot v11, personal account + NapCat), `miyu-
 
 ## Features
 
-- **QQ Official API v2**: automatic access_token refresh, WebSocket gateway (Hello / Identify / Heartbeat / Resume with auto-reconnect), private / group / channel messaging, passive replies with `msg_id` + `msg_seq` dedup and chunking.
+- **WebSocket gateway**: Hello / Identify / Heartbeat / Resume with auto-reconnect.
+- **Webhook callbacks**: Ed25519 signature verification, op=13 callback validation, op=0 event ACK, op=1 heartbeat reply and event-id dedup.
 - **Miyu venue bridge**: QQ message → `venue.session` → `session.send` with `as` / `venue` → subscribe `events` → forward `message.assistant` back to QQ and log `venue.delivered`.
 - **Rich media upload**: URL upload, direct binary upload (<= 5 MiB) and chunked upload (prepare -> presigned PUT -> part_finish -> merge), with group/private isolation; AI images from Miyu sessions are forwarded via `blob.get`.
 - **Plugins**: drop `.py` files into `MIYU_CONFIG_DIR/plugins/` to intercept messages, handle events, and register Miyu tools; hot reload supported.
@@ -33,6 +34,14 @@ By default, groups only deliver `@bot` messages (`GROUP_AT_MESSAGE_CREATE`). Ful
 ## QR onboarding
 
 Run `miyu qbot pair` in a terminal to print a QR code and connect URL, then scan with mobile QQ — credentials are saved to `MIYU_CONFIG_DIR/credentials.json` and loaded automatically. Alternatively use the `qbot_pair` tool (returns QR SVG + URL) and `qbot_pair_status` (`qr: true`, or `cancel: true`). Settings take precedence over saved credentials. The protocol uses `q.qq.com/lite/create_bind_task` + `poll_bind_result` with a local 32-byte AES-256-GCM key to decrypt `bot_encrypt_secret`; IP allowlist and intents still need platform configuration.
+
+## Webhook mode
+
+Set `qbot.transport = "webhook"` and configure `qbot.webhook_host` (default `0.0.0.0`), `qbot.webhook_port` (default `8080`; QQ allows 80/443/8080/8443), and `qbot.webhook_path` (default `/qbot/webhook`), then restart the extension. Point the QQ Open Platform callback URL at the HTTPS endpoint, e.g. `https://bot.example.com/qbot/webhook`.
+
+Either terminate TLS with a reverse proxy (leave `qbot.webhook_cert`/`qbot.webhook_key` empty), or set both to PEM paths so the extension serves HTTPS directly.
+
+`bin/qbot/webhook.py` verifies `X-Signature-Ed25519` over `timestamp + body` with a pure-stdlib Ed25519 implementation (RFC 8032 vectors) keyed by the seed derived from AppSecret. It answers `op=13` callback validation with `plain_token` + `signature` (`Ed25519(event_ts + plain_token)`), ACKs `op=0` with `{"op":12,"d":0}` while dispatching events asynchronously in order (dedup by event `id`), and replies to `op=1` with `{"op":11,"d":seq}`. Invalid, tampered or unsigned requests get `401`. `qbot_status` reports `transport` and webhook listener state.
 
 ## Rich media
 
