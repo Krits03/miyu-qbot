@@ -7,6 +7,7 @@ Started by the Miyu core as `miyu-qbot serve` over stdio JSON-RPC 2.0.
 import json
 import os
 import sys
+import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from miyu_ext import Extension, Reply  # noqa: E402
@@ -18,6 +19,7 @@ VERSION = "0.1.0"
 
 ext = Extension(PACKAGE_ID, VERSION)
 bridge = None
+_bridge_lock = threading.Lock()
 
 
 def log(message):
@@ -27,7 +29,9 @@ def log(message):
 def get_bridge():
     global bridge
     if bridge is None:
-        bridge = Bridge(ext, ext.config, log=log)
+        with _bridge_lock:
+            if bridge is None:
+                bridge = Bridge(ext, dict(ext.config), log=log)
     return bridge
 
 
@@ -131,6 +135,46 @@ def tool_send_media(args, call):
 
 
 @ext.tool(
+    "qbot_pair",
+    "Start QQ QR-code scan-to-bind pairing to obtain AppID and AppSecret automatically. Returns a QR SVG and connect URL; poll with qbot_pair_status.",
+    {"type": "object", "properties": {}},
+    access="read",
+    venues=("local",),
+    display_name={"en": "QR pair QQ bot", "zh": "扫码绑定 QQ 机器人"},
+)
+def tool_pair(args, call):
+    b = get_bridge()
+    info = b.start_pair()
+    text = ("Scan this QR code with mobile QQ to bind your official bot:\n{}\n"
+            "State: {} — {}".format(info.get("url") or "(generating...)",
+                                    info.get("state"), info.get("message")))
+    return Reply(text=text, data=info)
+
+
+@ext.tool(
+    "qbot_pair_status",
+    "Check the QR pairing state, or cancel an in-progress pairing.",
+    {
+        "type": "object",
+        "properties": {
+            "cancel": {"type": "boolean", "description": "Cancel the current pairing session."},
+            "qr": {"type": "boolean", "description": "Include the QR SVG and ASCII art."},
+        },
+    },
+    access="read",
+    venues=("local",),
+    display_name={"en": "QR pairing status", "zh": "扫码绑定状态"},
+)
+def tool_pair_status(args, call):
+    b = get_bridge()
+    if args.get("cancel"):
+        info = b.pair_session.cancel() if b.pair_session else {"state": "idle", "message": "no pairing"}
+    else:
+        info = b.pair_session.info(include_qr=bool(args.get("qr"))) if b.pair_session else {"state": "idle", "message": "no pairing"}
+    return Reply(text=json.dumps(info, ensure_ascii=False), data=info)
+
+
+@ext.tool(
     "qbot_reload_plugins",
     "Reload miyu-qbot user plugins from the config directory.",
     {"type": "object", "properties": {}},
@@ -180,6 +224,37 @@ def on_ready():
     b.start()
 
 
+def cli_pair():
+    """Interactive QR scan-to-bind from the terminal."""
+    from qbot import onboard
+    print("QQ official bot QR pairing")
+    print("Open the URL below on your phone's QQ, or scan the QR code.\n")
+
+    def on_qr(url, task_id):
+        print(onboard.render_qr(url, as_svg=False))
+        print("Connect URL: {}\n".format(url))
+        print("Waiting for QR scan... (Ctrl+C to cancel)")
+
+    def on_status(status, message):
+        if status == "completed":
+            print("Bound: {}".format(message))
+        elif status in ("expired", "timeout", "error"):
+            print("Pairing {}: {}".format(status, message))
+
+    try:
+        result = onboard.pair(on_qr=on_qr, on_status=on_status, log=log)
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+        return 130
+    if not result:
+        print("Pairing did not complete.")
+        return 1
+    print("AppID: {}".format(result["app_id"]))
+    print("AppSecret saved to {}".format(onboard.credentials_path()))
+    print("The gateway will start automatically (or run `miyu qbot serve` / restart the extension).")
+    return 0
+
+
 def main(argv):
     args = argv[1:]
     if args == ["serve"]:
@@ -188,9 +263,13 @@ def main(argv):
     if args == ["check"]:
         # `[check]` expects one JSON problem object per line, or no output at all.
         return 0
+    if args == ["pair"]:
+        return cli_pair()
     if args in (["--help"], ["-h"], []):
-        print("Usage: miyu qbot serve|check")
-        print("QQ official bot bridge for Miyu. Configure qbot.app_id and qbot.app_secret in settings.")
+        print("Usage: miyu qbot serve|check|pair")
+        print("  serve  Start the extension (launched by the Miyu core).")
+        print("  pair   Scan a QR code with mobile QQ to bind an official bot.")
+        print("  check  Manifest check hook.")
         return 0
     print("unknown arguments: {}".format(" ".join(args)), file=sys.stderr)
     return 2

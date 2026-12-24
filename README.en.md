@@ -14,7 +14,8 @@ Unlike the official `im` package (OneBot v11, personal account + NapCat), `miyu-
 - **Miyu venue bridge**: QQ message → `venue.session` → `session.send` with `as` / `venue` → subscribe `events` → forward `message.assistant` back to QQ and log `venue.delivered`.
 - **Rich media upload**: URL upload, direct binary upload (<= 5 MiB) and chunked upload (prepare -> presigned PUT -> part_finish -> merge), with group/private isolation; AI images from Miyu sessions are forwarded via `blob.get`.
 - **Plugins**: drop `.py` files into `MIYU_CONFIG_DIR/plugins/` to intercept messages, handle events, and register Miyu tools; hot reload supported.
-- Built-in tools: `qbot_status`, `qbot_send`, `qbot_send_media`, `qbot_reload_plugins`.
+- **QR scan-to-bind**: scan with mobile QQ to obtain AppID/AppSecret automatically; pure-stdlib AES-256-GCM and QR generation, credentials saved as `0600` in `MIYU_CONFIG_DIR/credentials.json`.
+- Built-in tools: `qbot_status`, `qbot_send`, `qbot_send_media`, `qbot_pair`, `qbot_pair_status`, `qbot_reload_plugins`.
 
 ## Install
 
@@ -28,6 +29,10 @@ miyu pkg install ./miyu-qbot
 Then fill in settings for `miyu-qbot`: `qbot.app_id`, `qbot.app_secret` (secret reference), `qbot.env` (`prod` / `sandbox`), `qbot.intents` (default `1107296259`), `qbot.sandbox`, and optional `qbot.allowed` allowlist. The gateway starts automatically when credentials arrive via `extension.config`. Logs: `~/.miyu/var/log/miyu-qbot/stderr`.
 
 By default, groups only deliver `@bot` messages (`GROUP_AT_MESSAGE_CREATE`). Full group messages require enabling "receive all messages" on the platform and group owner authorization.
+
+## QR onboarding
+
+Run `miyu qbot pair` in a terminal to print a QR code and connect URL, then scan with mobile QQ — credentials are saved to `MIYU_CONFIG_DIR/credentials.json` and loaded automatically. Alternatively use the `qbot_pair` tool (returns QR SVG + URL) and `qbot_pair_status` (`qr: true`, or `cancel: true`). Settings take precedence over saved credentials. The protocol uses `q.qq.com/lite/create_bind_task` + `poll_bind_result` with a local 32-byte AES-256-GCM key to decrypt `bot_encrypt_secret`; IP allowlist and intents still need platform configuration.
 
 ## Rich media
 

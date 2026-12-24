@@ -10,7 +10,8 @@
 - **Miyu 场所会话桥接**：收到 QQ 消息 → `venue.session` 找到/创建会话 → `session.send` 带 `as` / `venue` 交给 AI → 订阅 `events` 流 → 把 `message.assistant` 发回 QQ 并记 `venue.delivered`。
 - **富媒体上传与发送**：支持 URL 上传、二进制直传（≤5 MiB）、分片上传（预上传 → PUT 分片 → 分片完成 → 合并）三种方式，单聊/群聊隔离；自动把 Miyu 会话里 AI 发出的图片（`blob.get`）转传为 QQ 富媒体消息。
 - **插件开发**：把 `.py` 文件放进 `MIYU_CONFIG_DIR/plugins/`，可拦截消息、处理事件、注册 Miyu 工具，支持热重载。
-- 内置工具：`qbot_status`、`qbot_send`、`qbot_send_media`、`qbot_reload_plugins`。
+- **扫码授权接入**：手机 QQ 扫码自动获取 `AppID` / `AppSecret`（无需手抄凭据），纯标准库实现 AES-256-GCM 解密与 QR 码生成，凭据以 `0600` 权限存到 `MIYU_CONFIG_DIR/credentials.json`。
+- 内置工具：`qbot_status`、`qbot_send`、`qbot_send_media`、`qbot_pair`、`qbot_pair_status`、`qbot_reload_plugins`。
 
 ## 安装
 
@@ -41,6 +42,24 @@ qbot.app_secret = { secret = "qbot_secret" }
 ```
 
 设置保存后扩展会推送 `extension.config` 并自动启动网关；也可重启扩展。运行日志在 `~/.miyu/var/log/miyu-qbot/stderr`。
+
+### 扫码授权接入（推荐，免手抄凭据）
+
+不用去开放平台复制 `AppID` / `AppSecret`，用手机 QQ 扫码即可自动绑定机器人：
+
+**方式一：终端命令**
+
+```bash
+miyu qbot pair
+```
+
+终端会打印二维码和可点击的授权链接；用手机 QQ 扫码并确认后，凭据自动保存到 `MIYU_CONFIG_DIR/credentials.json`，重启/启动扩展即可连接网关。
+
+**方式二：在 Miyu 会话里用工具**
+
+让 AI 调用 `qbot_pair` → 返回二维码 SVG（`data.qr_svg`）与授权链接 → 用 `qbot_pair_status`（可传 `qr: true` 获取二维码、或 `cancel: true` 取消）查询进度。扫码完成后会自动写入凭据并启动网关。
+
+凭据优先级：设置页的 `qbot.app_id` / `qbot.app_secret` > `credentials.json`。扫码只取得凭据，IP 白名单、intents 与主动消息等权限仍需在开放平台配置；二维码约 10 分钟有效，过期自动刷新（最多 3 次）。协议基于 QQBot Connector 1.2.0 的 `q.qq.com/lite/create_bind_task` 与 `poll_bind_result`，本地用 32 字节随机 AES-256-GCM 密钥解密 `bot_encrypt_secret`，密钥不出现在日志与二维码中。
 
 **权限提醒**：群里默认只收到 `@机器人` 的消息（`GROUP_AT_MESSAGE_CREATE`）；要接收全量群消息（`GROUP_MESSAGE_CREATE`），需在开放平台开启「接收所有消息」并由群主授权。
 
@@ -112,10 +131,13 @@ miyu-qbot/
 │   ├── miyu-qbot         # 扩展主程序（serve 由核心启动，check 供 miyu check）
 │   ├── miyu_ext.py       # 官方开发包 miyu-agent/miyu-sdk 的 Python 版（Apache-2.0）
 │   └── qbot/
-│       ├── api.py        # QQ 官方 API v2 HTTP 客户端
+│       ├── api.py        # QQ 官方 API v2 HTTP 客户端（含富媒体上传）
 │       ├── gateway.py    # 纯标准库 WebSocket 网关客户端
 │       ├── bridge.py     # Miyu 场所会话桥接
-│       └── plugins.py    # 插件加载器
+│       ├── plugins.py    # 插件加载器
+│       ├── onboard.py    # 扫码授权接入（create_bind_task / poll_bind_result）
+│       ├── crypto.py     # 纯标准库 AES-256-GCM 解密
+│       └── qrcode.py     # 纯标准库 QR 码生成（ASCII / SVG）
 └── plugins/
     └── hello.py          # 示例插件
 ```

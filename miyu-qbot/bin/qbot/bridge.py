@@ -9,8 +9,9 @@ import time
 from collections import OrderedDict
 from datetime import datetime, timezone
 
-from .api import ApiError, QQApi
+from .api import ApiError, QQApi, PROD_API, SANDBOX_API
 from .gateway import GatewayClient
+from .onboard import PairSession, load_credentials
 from .plugins import PluginManager
 
 PLATFORM = "qbot"
@@ -42,6 +43,53 @@ class Bridge:
         self._dedup = OrderedDict()
         self._disabled = False
         self._started = False
+        self.pair_session = None
+        self.apply_saved_credentials()
+
+    def apply_saved_credentials(self):
+        """Fall back to credentials obtained via QR pairing if settings are empty."""
+        if self.api.app_id and self.api.app_secret:
+            return False
+        saved = load_credentials()
+        if not saved:
+            return False
+        self.api.app_id = saved["app_id"]
+        self.api.app_secret = saved["app_secret"]
+        self.log("using credentials from {}".format(saved.get("bound_at") and "QR pairing"))
+        return True
+
+    def apply_pair_result(self, result):
+        """Use freshly scanned credentials and start the gateway."""
+        if not result:
+            return False
+        self.api.app_id = result["app_id"]
+        self.api.app_secret = result["app_secret"]
+        self.api._token = None
+        self.api._expires_at = 0.0
+        with self._lock:
+            self._started = False
+        return self.start()
+
+    def start_pair(self, timeout=600.0):
+        """Start (or return the active) background QR pairing session."""
+        if self.pair_session is None:
+            self.pair_session = PairSession(log=self.log)
+        info = self.pair_session.start(timeout=timeout)
+        if not info.get("qr_svg"):
+            time.sleep(0.1)
+            info = self.pair_session.info(include_qr=True)
+        # Watch for completion and auto-start the gateway.
+        if self.pair_session.thread and not getattr(self.pair_session, "_watched", False):
+            self.pair_session._watched = True
+            thread = self.pair_session.thread
+
+            def watch():
+                thread.join()
+                if self.pair_session.result:
+                    self.apply_pair_result(self.pair_session.result)
+
+            threading.Thread(target=watch, name="qbot-pair-watch", daemon=True).start()
+        return info
 
     # Config helpers ----------------------------------------------------
 
@@ -532,6 +580,28 @@ BUILTIN_TOOLS = [
         "venues": ["local"],
         "display_name": {"en": "Send QQ media", "zh": "发送 QQ 富媒体"},
         "subject": "target",
+    },
+    {
+        "name": "qbot_pair",
+        "description": "Start QQ QR-code scan-to-bind pairing to obtain AppID and AppSecret automatically. Returns a QR SVG and connect URL; poll with qbot_pair_status.",
+        "input_schema": {"type": "object", "properties": {}},
+        "access": "read",
+        "venues": ["local"],
+        "display_name": {"en": "QR pair QQ bot", "zh": "扫码绑定 QQ 机器人"},
+    },
+    {
+        "name": "qbot_pair_status",
+        "description": "Check the QR pairing state, or cancel an in-progress pairing.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "cancel": {"type": "boolean", "description": "Cancel the current pairing session."},
+                "qr": {"type": "boolean", "description": "Include the QR SVG and ASCII art."},
+            },
+        },
+        "access": "read",
+        "venues": ["local"],
+        "display_name": {"en": "QR pairing status", "zh": "扫码绑定状态"},
     },
     {
         "name": "qbot_reload_plugins",
