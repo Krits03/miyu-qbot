@@ -1,6 +1,6 @@
 [package]
 protocol = [1, 1]
-version = "0.1.0"
+version = "1.0.0"
 name = { en = "QQ Official Bot", zh = "QQ 官方机器人" }
 summary = { en = "Connect Miyu to QQ official bots via API v2, with plugins.", zh = "通过 QQ 开放平台官方机器人 API v2 把 Miyu 接入 QQ 单聊、群聊与频道，支持插件开发。" }
 author = "Krits03"
