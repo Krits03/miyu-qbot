@@ -77,15 +77,17 @@ class Bridge:
             ]}, timeout=10.0)
         except Exception as error:
             self.log("could not write qbot.app_id to settings: {}".format(error))
-        if self.gateway:
-            self.gateway.stop()
-            self.gateway = None
-        if self.webhook:
-            self.webhook.stop()
-            self.webhook = None
+        # Hold the lock across stop + start so a concurrent extension.config
+        # push cannot start a second transport in between.
         with self._lock:
+            if self.gateway:
+                self.gateway.stop()
+                self.gateway = None
+            if self.webhook:
+                self.webhook.stop()
+                self.webhook = None
             self._started = False
-        return self.start()
+            return self.start()
 
     def start_pair(self, timeout=600.0):
         """Start (or return the active) background QR pairing session."""
@@ -118,9 +120,12 @@ class Bridge:
         """Pairing state for the web page and tools, including the account summary."""
         session = self.pair_session
         if session is None:
-            info = {"state": "idle", "message": "", "url": None, "task_id": None, "app_id": None}
+            info = {"state": "idle", "message": "", "url": None, "task_id": None, "app_id": None,
+                    "active": False}
         else:
             info = session.info(include_qr=include_qr)
+            # The web card only needs the SVG; keep web polls small.
+            info.pop("qr_ascii", None)
         info["account"] = self.account_info()
         return info
 
@@ -129,10 +134,10 @@ class Bridge:
         settings_id = str(self.setting("app_id", "") or "")
         settings_secret = str(self.setting("app_secret", "") or "")
         saved = load_credentials()
-        if settings_id and settings_secret:
-            source = "settings"
-        elif saved:
+        if saved and (not (settings_id and settings_secret) or str(saved.get("app_id")) == settings_id):
             source = "paired"
+        elif settings_id and settings_secret:
+            source = "settings"
         elif settings_id:
             source = "partial"
         else:
@@ -149,6 +154,34 @@ class Bridge:
             "env": self.api.env,
             "bound_at": (saved or {}).get("bound_at") if source == "paired" else None,
         }
+
+    def refresh_credentials_after_config(self, changed=None):
+        """Re-read credentials after a qbot.app_id / qbot.app_secret change.
+
+        QR pairing mirrors only the AppID into settings, so a saved credential
+        for that same AppID keeps its paired AppSecret instead of an older
+        secret that may still be sitting in the settings secret field.
+        """
+        changed = changed or {}
+        settings_id = str(self.setting("app_id", "") or "")
+        settings_secret = str(self.setting("app_secret", "") or "")
+        saved = load_credentials()
+        if "qbot.app_secret" in changed and str(changed.get("qbot.app_secret") or ""):
+            # The secret was edited explicitly: settings win.
+            self.api.app_id, self.api.app_secret = settings_id, settings_secret
+            return "settings"
+        changed_id = changed.get("qbot.app_id")
+        if changed_id and saved and str(saved.get("app_id")) == str(changed_id):
+            self.api.app_id, self.api.app_secret = saved["app_id"], saved["app_secret"]
+            return "paired"
+        if settings_id and settings_secret:
+            self.api.app_id, self.api.app_secret = settings_id, settings_secret
+            return "settings"
+        if saved:
+            self.api.app_id, self.api.app_secret = saved["app_id"], saved["app_secret"]
+            return "paired"
+        self.api.app_id, self.api.app_secret = settings_id, settings_secret
+        return "partial" if settings_id else "none"
 
     # Config helpers ----------------------------------------------------
 

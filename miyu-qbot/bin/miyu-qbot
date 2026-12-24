@@ -15,7 +15,7 @@ from qbot.bridge import Bridge, BUILTIN_TOOLS  # noqa: E402
 from qbot.plugins import PluginApi  # noqa: E402
 
 PACKAGE_ID = "miyu-qbot"
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 ext = Extension(PACKAGE_ID, VERSION)
 bridge = None
@@ -236,22 +236,21 @@ def on_event(params):
 
 @ext.on_config
 def on_config(changed):
-    global bridge
     b = get_bridge()
     b.config.update({k: v for k, v in changed.items() if v is not None})
     for k, v in changed.items():
         if v is None:
             b.config.pop(k, None)
-    # Credentials can be supplied later on the settings screen.
-    b.api.app_id = b.setting("app_id", "") or ""
-    b.api.app_secret = b.setting("app_secret", "") or ""
     env = b.setting("env", "prod")
     b.api.env = env
     from qbot.api import SANDBOX_API, PROD_API
     b.api.base = SANDBOX_API if env == "sandbox" else PROD_API
-    # Keep using credentials saved by QR pairing when the settings secret is empty.
-    if not b.api.app_secret:
-        b.apply_saved_credentials()
+    creds_touched = any(k in changed for k in ("qbot.app_id", "qbot.app_secret"))
+    if creds_touched or not (b.api.app_id and b.api.app_secret):
+        before = (b.api.app_id, b.api.app_secret)
+        b.refresh_credentials_after_config(changed if creds_touched else {})
+        if (b.api.app_id, b.api.app_secret) != before and (b.gateway or b.webhook):
+            b.stop()
     if b.gateway is None and b.webhook is None and b.api.app_id and b.api.app_secret:
         b.start()
 

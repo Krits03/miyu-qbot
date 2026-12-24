@@ -46,7 +46,7 @@ def _portal_post(path, payload, timeout=10.0):
     req = urllib.request.Request(url, data=data, headers={
         "Content-Type": "application/json",
         "Accept": "application/json",  # q.qq.com returns an anti-bot JS page otherwise
-        "User-Agent": "miyu-qbot/0.1.0",
+        "User-Agent": "miyu-qbot/1.1.1",
     }, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -207,15 +207,29 @@ class PairSession:
 
     def start(self, timeout=DEFAULT_TIMEOUT):
         with self.lock:
-            if self.thread and self.thread.is_alive():
+            if self.thread and self.thread.is_alive() and self.state != "cancelled":
                 return {"state": self.state, "url": self.url, "qr_svg": self.qr_svg}
-            self.stop_event.clear()
+            # A new generation gets its own stop event: clearing a cancelled
+            # session's event would revive the old worker thread.
+            self._generation = getattr(self, "_generation", 0) + 1
+            generation = self._generation
+            stop_event = threading.Event()
+            self.stop_event = stop_event
             self.state = "waiting"
             self.message = "waiting for QR scan"
+            self.url = None
+            self.task_id = None
+            self.qr_svg = None
+            self.qr_ascii = None
             self.result = None
+
+        def stale():
+            return self._generation != generation or stop_event.is_set()
 
         def on_qr(url, task_id):
             with self.lock:
+                if stale():
+                    return
                 self.url = url
                 self.task_id = task_id
                 self.qr_svg = render_qr(url, as_svg=True)
@@ -224,6 +238,8 @@ class PairSession:
 
         def on_status(status, message):
             with self.lock:
+                if stale():
+                    return
                 self.message = message
                 if status in ("expired", "timeout", "error"):
                     self.state = status
@@ -231,24 +247,27 @@ class PairSession:
         def worker():
             try:
                 result = pair(timeout=timeout, on_qr=on_qr, on_status=on_status,
-                              log=self.log, stop_event=self.stop_event)
-                if result:
-                    with self.lock:
+                              log=self.log, stop_event=stop_event)
+                with self.lock:
+                    if self._generation != generation:
+                        return
+                    if result:
                         self.result = result
                         self.state = "completed"
                         self.message = "AppID {}".format(result.get("app_id") or "")
             except Exception as error:
                 with self.lock:
-                    self.state = "error"
-                    self.message = str(error)
+                    if self._generation == generation and not stop_event.is_set():
+                        self.state = "error"
+                        self.message = str(error)
 
         self.thread = threading.Thread(target=worker, name="qbot-pair", daemon=True)
         self.thread.start()
         return self.info()
 
     def cancel(self):
-        self.stop_event.set()
         with self.lock:
+            self.stop_event.set()
             self.state = "cancelled"
             self.message = "cancelled"
         return self.info()

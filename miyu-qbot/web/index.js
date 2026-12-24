@@ -226,6 +226,7 @@ export function apply(ctx) {
   const copyUrl = async () => {
     const url = state.info && state.info.url;
     if (!url) return;
+    if (!ctx.host || !ctx.host.clipboard) return;
     try {
       await ctx.host.clipboard.write(url);
     } catch (err) {
