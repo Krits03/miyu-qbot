@@ -167,7 +167,8 @@ class QQApi:
         return self.call("POST", "/v2/groups/{}/messages".format(group_openid), body)
 
     def send_user(self, user_openid, text, msg_id=None, event_id=None, msg_seq=None,
-                  msg_type=0, markdown=None, media=None, keyboard=None, is_wakeup=False):
+                  msg_type=0, markdown=None, media=None, keyboard=None, is_wakeup=False,
+                  message_reference=None):
         body = {"msg_type": msg_type}
         if msg_type == 0:
             body["content"] = text
@@ -185,6 +186,8 @@ class QQApi:
             body["keyboard"] = keyboard
         if is_wakeup:
             body["is_wakeup"] = True
+        if message_reference:
+            body["message_reference"] = message_reference
         return self.call("POST", "/v2/users/{}/messages".format(user_openid), body)
 
     def send_channel(self, channel_id, text, msg_id=None, msg_type=0, markdown=None):
@@ -309,7 +312,8 @@ class QQApi:
                                    msg_type=7, media=media, message_reference=message_reference)
         if kind == "user":
             return self.send_user(target, "", msg_id=msg_id, msg_seq=msg_seq,
-                                  msg_type=7, media=media, is_wakeup=is_wakeup)
+                                  msg_type=7, media=media, is_wakeup=is_wakeup,
+                                  message_reference=message_reference)
         raise ValueError("rich media messages support only group and user, got " + str(kind))
 
     def upload_media(self, kind, target, url=None, data=None, file_name=None,

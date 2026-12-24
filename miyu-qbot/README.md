@@ -12,7 +12,8 @@
 - **富媒体双向收发**：QQ 发来的图片、文件、语音、视频（`attachments`）会下载并通过 `blob.open/write/close` 存成 Miyu blob，作为 `session.send` 的附件交给 AI（≤20 MiB，失败/超限会附说明）；AI 在 QQ 会话里发出去的图片/表情（`tool.result` 的 `sent`）、用 `show` 展示的文件（`file.shown` 效果，≤20 MiB）以及 `qbot_send_media` 会按图片/视频/语音/文件类型自动上传发送到对应 QQ 会话。支持 URL 上传、二进制直传（≤5 MiB）、分片上传（预上传 → PUT 分片 → 分片完成 → 合并），单聊/群聊隔离。
 - **插件开发**：把 `.py` 文件放进 `MIYU_CONFIG_DIR/plugins/`，可拦截消息、处理事件、注册 Miyu 工具，支持热重载。
 - **扫码授权接入**：手机 QQ 扫码自动获取 `AppID` / `AppSecret`（无需手抄凭据），纯标准库实现 AES-256-GCM 解密与 QR 码生成，凭据以 `0600` 权限存到 `MIYU_CONFIG_DIR/credentials.json`。
-- 内置工具：`qbot_status`、`qbot_send`、`qbot_send_media`、`qbot_pair`、`qbot_pair_status`、`qbot_reload_plugins`。
+- **消息引用回复**：入站解析 QQ 引用消息为 Miyu 的 `venue.reply_to` / `venue.quoted`；AI 在 QQ 群聊/私聊里可调用 `qbot_quote {msg}`，让下一条发出的消息引用指定的那条消息（QQ `message_reference`）。
+- 内置工具：`qbot_status`、`qbot_send`、`qbot_send_media`、`qbot_quote`、`qbot_pair`、`qbot_pair_status`、`qbot_reload_plugins`。
 
 ## 安装
 
@@ -128,6 +129,15 @@ qbot_send_media(data="/abs/path/sticker.webp")   # QQ 会话内，默认发到�
 **QQ 媒体入站（QQ → Miyu）**：用户发来的图片、文件、语音、视频（消息里的 `attachments`）会逐个下载（签名 URL，失败时带 `Authorization: QQBot <token>` 重试），通过 `blob.open` / `blob.write` / `blob.close`（每块 512 KiB）存成 Miyu blob，并作为 `session.send` 的 `attachments`（`{blob, name, media_type}`）附加给 AI；同时 `venue.media` 记录每样附件（成功附加的标 `shown: true`）。纯媒体消息（无文字）的 `text` 为空字符串，不再塞占位文本。
 
 **超过 20 MiB 的附件**：Miyu blob 上限为 20 MiB，超过时（或核心拒绝存 blob 时，例如无法缩小的超大动图）桥会流式下载到**会话工作目录** `incoming/<消息编号>/<文件名>`（上限 200 MiB），并在正文附注该相对路径，AI 可用 `read` / `shell` 等工具直接读取处理；下载失败仍会附注原因，消息不会丢。
+
+## 消息引用回复
+
+Miyu 核心的场所消息本身支持引用字段（`venue.reply_to` / `venue.quoted`），本包按 QQ 官方机器人 API v2 的引用机制实现双向支持：
+
+- **入站（用户引用某条消息）**：从事件 `message_scene.ext` 取 `msg_idx`（这条消息的引用索引）与 `ref_msg_idx`（被引用消息的索引），从 `msg_elements` 取被引用内容（发送者、正文、附件类型），写入 `session.send` 的 `venue.reply_to`（能匹配到已知平台消息编号时用编号，否则用引用索引）与 `venue.quoted {name, text}`；该消息自己的 `msg_idx` 也会记入引用索引簿，供之后被引用。
+- **出站（AI 引用回复）**：提供 `qbot_quote {msg}` 工具（仅 QQ 群聊 / 私聊提供，语义同官方 `im` 插件的 `qq_quote`）——`msg` 为聊天记录里的平台消息编号 `[msg=…]`；调用后**下一条发出的消息**（文本或富媒体）带上 QQ `message_reference: {message_id: <REFIDX>}`，随后自动清除；`turn.ended` 时未使用的引用也会清除。机器人发出的消息编号与 `ext_info.ref_idx` 也会记入索引簿，所以 AI 既能引用用户消息，也能引用自己发过的消息。
+- **引用索引簿**：按 QQ 场所保存最近 500 条 `消息编号 → REFIDX` 映射，持久化在 `$MIYU_STATE_DIR/quotes.json`，重启后仍可引用旧消息。
+- **与其他插件隔离**：工具统一 `qbot_` 前缀（官方 im 插件是 `qq_` / `tg_` 等），平台前缀 `qbot:` 不同，状态文件位于本包自己的 `var/lib/miyu-qbot/`、设置键为 `miyu-qbot.*`，与官方 `im` 及其他插件互不冲突；引用的读写只作用于 `qbot:` 场所会话。
 
 ## 插件开发
 

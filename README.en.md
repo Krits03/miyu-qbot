@@ -16,7 +16,8 @@ Unlike the official `im` package (OneBot v11, personal account + NapCat), `miyu-
 - **Two-way rich media**: QQ attachments (images, files, voice, video) are downloaded and stored as Miyu blobs via `blob.open/write/close`, then passed to the AI as `session.send` attachments (<= 20 MiB; failures/oversize become notes); images/stickers the AI sends (`tool.result.sent`), files displayed with `show` (`file.shown` effects, up to 20 MiB) and `qbot_send_media` are uploaded and sent to the matching QQ chat as image/video/voice/file messages. URL upload, direct binary upload (<= 5 MiB) and chunked upload (prepare -> presigned PUT -> part_finish -> merge) are supported, with group/private isolation.
 - **Plugins**: drop `.py` files into `MIYU_CONFIG_DIR/plugins/` to intercept messages, handle events, and register Miyu tools; hot reload supported.
 - **QR scan-to-bind**: scan with mobile QQ to obtain AppID/AppSecret automatically; pure-stdlib AES-256-GCM and QR generation, credentials saved as `0600` in `MIYU_CONFIG_DIR/credentials.json`.
-- Built-in tools: `qbot_status`, `qbot_send`, `qbot_send_media`, `qbot_pair`, `qbot_pair_status`, `qbot_reload_plugins`.
+- **Quote replies**: inbound QQ quote messages become Miyu `venue.reply_to` / `venue.quoted`; the AI can call `qbot_quote {msg}` in QQ groups/private chats so the next outgoing message quotes that message via QQ `message_reference`.
+- Built-in tools: `qbot_status`, `qbot_send`, `qbot_send_media`, `qbot_quote`, `qbot_pair`, `qbot_pair_status`, `qbot_reload_plugins`.
 
 ## Install
 
@@ -46,6 +47,15 @@ Either terminate TLS with a reverse proxy (leave `miyu-qbot.webhook_cert`/`miyu-
 ## Rich media
 
 `miyu-qbot.api.QQApi` provides `upload_url`, `upload_data` (base64, <= 5 MiB), `upload_chunked` (prepare + presigned PUT + part_finish + merge), the unified `upload_media` (auto-selects direct vs chunked; `data` accepts bytes, base64 or a local file path), and `send_media` (`msg_type=7`). `kind` is `group` or `user`; `file_info` is scoped to that scene and cannot be reused across group/private. `file_type` is guessed from the filename when omitted (1 image, 2 video, 3 voice, 4 file). The built-in `qbot_send_media` tool (available in local, QQ group and private sessions; `target` defaults to the current QQ chat) and `api.send_media` / `api.upload` plugin helpers wrap these. The bridge also handles `tool.result` events: `sent` images/stickers (read via `blob.get`) and `file.shown` effects from `show` are uploaded and sent to the matching QQ chat automatically, logging `venue.delivered`; uncommon image formats refused by QQ (webp/bmp) fall back to file messages. In the other direction, inbound QQ `attachments` (image/file/voice/video) are downloaded, stored as blobs with `blob.open/write/close` (512 KiB chunks) and passed as `session.send.attachments` (`{blob, name, media_type}`). Attachments over the 20 MiB blob limit (or refused by the core, e.g. unshrinkable oversized animated images) are streamed into the session workspace under `incoming/<message id>/<file name>` (up to 200 MiB) and mentioned by relative path in the text so the AI can read them with its tools; failed downloads are noted instead of dropping the message.
+
+## Quote replies
+
+Miyu venue messages support quote fields (`venue.reply_to` / `venue.quoted`). This package implements both directions with QQ official bot API v2:
+
+- **Inbound**: read `message_scene.ext` (`msg_idx` for this message's quote index, `ref_msg_idx` for the quoted message's index) and `msg_elements` (author, content, attachment kinds), then pass `venue.reply_to` (the resolved platform message id when known, otherwise the quote index) and `venue.quoted {name, text}` on `session.send`. The incoming message's own `msg_idx` is kept in the quote index so it can be quoted later.
+- **Outbound**: the `qbot_quote {msg}` tool (offered in QQ groups and private chats only; same semantics as the official `im` package's `qq_quote`) takes the platform message id shown as `[msg=…]` in chat history. The next outgoing message (text or rich media) carries QQ `message_reference: {message_id: <REFIDX>}` and consumes the pending quote; an unused quote is cleared on `turn.ended`. Message ids and `ext_info.ref_idx` from the bot's own sent messages are also recorded, so the AI can quote both user messages and its own.
+- **Quote index**: last 500 `message id → REFIDX` mappings per QQ venue, persisted in `$MIYU_STATE_DIR/quotes.json` and reloaded across restarts.
+- **Plugin isolation**: tools use the `qbot_` prefix (the official `im` package uses `qq_` / `tg_`), venues use the `qbot:` platform prefix, state lives in this package's own `var/lib/miyu-qbot/` directory and settings use `miyu-qbot.*`, so it does not conflict with the official `im` package or other plugins; quote handling only touches `qbot:` venue sessions.
 
 ## Plugins
 

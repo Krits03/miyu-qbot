@@ -146,10 +146,13 @@ class Bridge:
         self._by_session = {}      # session id -> venue
         self._reply_ctx = {}       # session id -> {"msg_id", "seq", "at", "kind", "target"}
         self._last_message = {}    # venue -> time.monotonic() of the last message
+        self._quotes = {}          # venue -> OrderedDict(msg_id -> {"ref", "name", "bot"})
+        self._pending_quotes = {}  # session -> {"ref", "msg", "venue", "name", "at"}
         self._dedup = OrderedDict()
         self._disabled = False
         self._started = False
         self.pair_session = None
+        self._load_quotes()
         self.apply_saved_credentials()
 
     def apply_saved_credentials(self):
@@ -543,6 +546,7 @@ class Bridge:
             self.send_to_venue(venue, reply_text, msg_id=msg_id)
             if not pass_through:
                 return
+        self._remember_incoming(venue, raw, sender)
         session = self._session_for_message(venue, kind, peer)
         if not session:
             self.log("no session for venue {}".format(venue))
@@ -560,6 +564,11 @@ class Bridge:
         if not message_text and not attachments:
             message_text = "[{}]".format(event.lower())
         body = self._venue_body(event, raw, sender, message, attached_urls)
+        reply_to, quoted = self._inbound_quote(venue, raw)
+        if reply_to:
+            body["reply_to"] = reply_to
+            if quoted:
+                body["quoted"] = quoted
         params = {
             "session": session,
             "text": message_text,
@@ -671,7 +680,7 @@ class Bridge:
 
     def _open_attachment(self, url):
         """Open a QQ attachment URL (signed; falls back to bot auth on 401/403)."""
-        headers = {"User-Agent": "miyu-qbot/1.2.0"}
+        headers = {"User-Agent": "miyu-qbot/1.2.1"}
         tried_auth = False
         while True:
             request = urllib.request.Request(url, headers=headers)
@@ -882,6 +891,180 @@ class Bridge:
             attached.add(url)
         return attachments, attached, notes
 
+    # Quote references --------------------------------------------------
+
+    def _quotes_path(self):
+        state_dir = os.environ.get("MIYU_STATE_DIR")
+        if not state_dir:
+            state_dir = os.path.join(os.path.expanduser("~"), ".miyu", "var", "lib", "miyu-qbot")
+        return os.path.join(state_dir, "quotes.json")
+
+    def _load_quotes(self):
+        try:
+            with open(self._quotes_path(), encoding="utf-8") as handle:
+                raw = json.load(handle)
+        except (OSError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        for venue, items in raw.items():
+            if not isinstance(items, dict):
+                continue
+            book = OrderedDict()
+            for msg_id, entry in items.items():
+                if isinstance(entry, dict) and entry.get("ref"):
+                    book[str(msg_id)] = {
+                        "ref": str(entry["ref"]),
+                        "name": clean_words(entry.get("name"), 64) or "",
+                        "bot": bool(entry.get("bot")),
+                    }
+            if book:
+                self._quotes[str(venue)] = book
+
+    def _save_quotes(self):
+        data = {venue: dict(book) for venue, book in self._quotes.items()}
+        path = self._quotes_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, ensure_ascii=False)
+            os.replace(tmp, path)
+        except OSError as error:
+            self.log("save quote index failed: {}".format(error))
+
+    def _remember_quote(self, venue, msg_id, ref, name="", bot=False):
+        """Remember the QQ quote index (REFIDX) for a platform message id."""
+        msg_id = platform_id(msg_id, 128)
+        ref = clean_words(ref, 128)
+        if not venue or not msg_id or not ref:
+            return
+        with self._lock:
+            book = self._quotes.get(venue)
+            if book is None:
+                book = OrderedDict()
+                self._quotes[venue] = book
+            if msg_id in book:
+                book.move_to_end(msg_id)
+            book[msg_id] = {"ref": ref, "name": clean_words(name, 64) or "", "bot": bool(bot)}
+            while len(book) > 500:
+                book.popitem(last=False)
+            self._save_quotes()
+
+    def _remember_sent(self, venue, result):
+        """Record the quote index returned by QQ for a message the bot sent."""
+        if not isinstance(result, dict):
+            return
+        msg_id = result.get("id")
+        ext = result.get("ext_info")
+        ref = ext.get("ref_idx") if isinstance(ext, dict) else None
+        if msg_id and ref:
+            self._remember_quote(venue, str(msg_id), str(ref), name="Miyu", bot=True)
+
+    def _scene_ext(self, raw):
+        scene = raw.get("message_scene")
+        result = {}
+        if isinstance(scene, dict):
+            for item in scene.get("ext") or []:
+                if isinstance(item, str) and "=" in item:
+                    key, value = item.split("=", 1)
+                    result[key.strip()] = value.strip()
+        return result
+
+    def _remember_incoming(self, venue, raw, sender):
+        ext = self._scene_ext(raw)
+        msg_id = clean_words(raw.get("id"), 128)
+        index = clean_words(ext.get("msg_idx"), 128)
+        if msg_id and index:
+            self._remember_quote(venue, msg_id, index, name=sender.get("name") or "", bot=False)
+
+    def _msg_id_for_ref(self, venue, ref):
+        with self._lock:
+            for msg_id, entry in (self._quotes.get(venue) or {}).items():
+                if entry.get("ref") == ref:
+                    return msg_id
+        return None
+
+    def _find_quote(self, venue, msg):
+        msg = str(msg or "").strip()
+        if not msg:
+            return None
+        with self._lock:
+            book = self._quotes.get(venue) or {}
+            entry = book.get(msg)
+            if entry:
+                return {"msg": msg, **entry}
+            for msg_id, item in book.items():
+                if item.get("ref") == msg:
+                    return {"msg": msg_id, **item}
+        return None
+
+    def _inbound_quote(self, venue, raw):
+        """Return (reply_to, quoted) parsed from a QQ quote-reply message."""
+        ext = self._scene_ext(raw)
+        is_quote = raw.get("message_type") == 103 or bool(ext.get("ref_msg_idx"))
+        if not is_quote:
+            return None, None
+        elements = [e for e in (raw.get("msg_elements") or []) if isinstance(e, dict)]
+        ref = clean_words(ext.get("ref_msg_idx"), 128)
+        element = next((e for e in elements if ref and e.get("msg_idx") == ref), elements[0] if elements else {})
+        if not ref:
+            ref = clean_words(element.get("msg_idx"), 128)
+        if not ref:
+            return None, None
+        known = self._msg_id_for_ref(venue, ref)
+        reply_to = platform_id(known or ref, 128)
+        if not reply_to:
+            return None, None
+        author = element.get("author") if isinstance(element.get("author"), dict) else {}
+        name = (clean_words(author.get("username"), 64)
+                or clean_words(author.get("member_openid"), 64)
+                or clean_words(author.get("user_openid") or author.get("id"), 64))
+        if not name:
+            entry = self._find_quote(venue, known or ref)
+            name = (entry.get("name") if entry else None) or "QQ 用户"
+        text = str(element.get("content") or "")
+        if not text:
+            kinds = []
+            for item in element.get("attachments") or []:
+                if not isinstance(item, dict):
+                    continue
+                ctype = str(item.get("content_type") or "").lower()
+                kinds.append("图片" if ctype.startswith("image")
+                             else "语音" if ctype.startswith(("voice", "audio"))
+                             else "视频" if ctype.startswith("video") else "文件")
+            text = "、".join("[" + kind + "]" for kind in kinds) or "[引用的消息]"
+        if len(text) > 2000:
+            text = text[:2000]
+        return reply_to, {"name": name, "text": text}
+
+    def set_pending_quote(self, session, msg):
+        """Set (validated in `session`'s QQ chat) that the next outgoing message quotes `msg`."""
+        with self._lock:
+            venue = self._by_session.get(session)
+        if not venue:
+            return False, "qbot_quote can only be used inside a QQ chat session."
+        entry = self._find_quote(venue, msg)
+        if not entry:
+            return False, "Message {} was not found in this QQ chat (unknown or expired quote index).".format(msg)
+        with self._lock:
+            self._pending_quotes[session] = {
+                "ref": entry["ref"], "msg": entry["msg"], "venue": venue,
+                "name": entry.get("name") or "", "at": time.time(),
+            }
+        return True, entry
+
+    def clear_pending_quote(self, session):
+        with self._lock:
+            self._pending_quotes.pop(session, None)
+
+    def _take_pending_quote(self, session):
+        with self._lock:
+            pending = self._pending_quotes.pop(session, None)
+        if not pending or time.time() - pending.get("at", 0) > 600:
+            return None
+        return pending
+
     # Outgoing (Miyu event push -> QQ) ----------------------------------
 
     def on_event(self, params):
@@ -903,6 +1086,7 @@ class Bridge:
                     self._deliver_blob(session, block["blob"], session, event.get("turn"),
                                        block.get("media_type"))
         elif kind == "turn.ended":
+            self.clear_pending_quote(session)
             with self._lock:
                 ctx = self._reply_ctx.get(session)
                 if ctx and time.time() - ctx["at"] > 3600:
@@ -922,26 +1106,31 @@ class Bridge:
             raise ValueError("bad venue: " + str(venue))
         return self._send_chunked(kind, target, text, msg_id=msg_id, msg_seq=msg_seq, **kwargs)
 
-    def _send_chunked(self, kind, target, text, msg_id=None, msg_seq=None, is_wakeup=False):
+    def _send_chunked(self, kind, target, text, msg_id=None, msg_seq=None, is_wakeup=False,
+                      message_reference=None):
         text = str(text or "")
         if not text.strip():
             return []
         chunks = [text[i:i + MAX_CHUNK] for i in range(0, len(text), MAX_CHUNK)]
         results = []
         seq = msg_seq or 1
+        reference = message_reference
         for chunk in chunks:
             try:
                 if kind == "group":
-                    result = self.api.send_group(target, chunk, msg_id=msg_id, msg_seq=seq if msg_id else None)
+                    result = self.api.send_group(target, chunk, msg_id=msg_id, msg_seq=seq if msg_id else None,
+                                                 message_reference=reference)
                 elif kind == "channel":
                     result = self.api.send_channel(target, chunk, msg_id=msg_id)
                 else:
                     result = self.api.send_user(target, chunk, msg_id=msg_id,
-                                                msg_seq=seq if msg_id else None, is_wakeup=is_wakeup)
+                                                msg_seq=seq if msg_id else None, is_wakeup=is_wakeup,
+                                                message_reference=reference)
                 results.append(result)
             except ApiError as error:
                 self.log("send to {}:{} failed: {}".format(kind, target, error))
                 break
+            reference = None
             seq += 1
         return results
 
@@ -957,11 +1146,16 @@ class Bridge:
         # Passive reply only while within 60 min and under the per-message limit
         now = time.time()
         use_msg_id = ctx.get("msg_id") and now - ctx["at"] <= 3600 and ctx["seq"] <= MAX_REPLY_SEQ
+        pending = self._take_pending_quote(session)
+        reference = {"message_id": pending["ref"]} if pending else None
         results = self._send_chunked(
             kind, target, text,
             msg_id=ctx["msg_id"] if use_msg_id else None,
             msg_seq=ctx["seq"] if use_msg_id else None,
+            message_reference=reference,
         )
+        for result in results:
+            self._remember_sent(venue, result)
         if use_msg_id:
             with self._lock:
                 ctx["seq"] += len(results) + 1
@@ -1099,12 +1293,17 @@ class Bridge:
         api_kind = "user" if kind == "private" else kind
         if api_kind not in ("group", "user"):
             return False
+        with self._lock:
+            venue = self._by_session.get(session)
+        pending = self._take_pending_quote(session)
+        reference = {"message_id": pending["ref"]} if pending else None
 
         def _send(kind_of_file):
             return self.send_media(
                 api_kind, target, data=data, file_name=file_name, file_type=kind_of_file,
                 msg_id=ctx["msg_id"] if use_msg_id else None,
                 msg_seq=ctx["seq"] if use_msg_id else None,
+                message_reference=reference,
             )
 
         try:
@@ -1125,6 +1324,8 @@ class Bridge:
         if use_msg_id:
             with self._lock:
                 ctx["seq"] += 1
+        if venue:
+            self._remember_sent(venue, result)
         sent_id = result.get("id") if isinstance(result, dict) else None
         # Only log venue.delivered when there is something to render (text or
         # image hashes) and the platform returned a message id; shown files
@@ -1166,7 +1367,7 @@ class Bridge:
 
     def send_media(self, kind, target, url=None, data=None, file_name=None,
                    file_type=None, msg_id=None, msg_seq=None, srv_send_msg=False,
-                   force_chunked=False, file_info=None):
+                   force_chunked=False, file_info=None, message_reference=None):
         """Upload (if needed) and send a rich media message to a QQ group or user."""
         if not file_info:
             uploaded = self.api.upload_media(
@@ -1178,7 +1379,8 @@ class Bridge:
             file_info = uploaded.get("file_info")
             if not file_info:
                 raise ApiError(40093001, "upload returned no file_info")
-        return self.api.send_media(kind, target, file_info, msg_id=msg_id, msg_seq=msg_seq)
+        return self.api.send_media(kind, target, file_info, msg_id=msg_id, msg_seq=msg_seq,
+                                   message_reference=message_reference)
 
     def send_media_to_venue(self, venue, **kwargs):
         """Upload and send media to a venue id like qbot:group:<id> / qbot:private:<id>."""
@@ -1236,6 +1438,21 @@ BUILTIN_TOOLS = [
         "venues": ["local", "private", "group"],
         "display_name": {"en": "Send QQ media", "zh": "发送 QQ 富媒体"},
         "subject": "target",
+    },
+    {
+        "name": "qbot_quote",
+        "description": "Quote a message in the next reply: the next outgoing message in the current QQ chat quotes the message with platform id `msg` (shown as [msg=…] in chat history).",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "msg": {"type": "string", "description": "Platform message id of the message to quote in the current QQ chat."},
+            },
+            "required": ["msg"],
+        },
+        "access": "outbound",
+        "venues": ["private", "group"],
+        "display_name": {"en": "Quote QQ message", "zh": "引用 QQ 消息"},
+        "subject": "msg",
     },
     {
         "name": "qbot_pair",

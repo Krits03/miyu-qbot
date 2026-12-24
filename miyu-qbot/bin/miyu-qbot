@@ -15,7 +15,7 @@ from qbot.bridge import SETTINGS_PREFIX, Bridge, BUILTIN_TOOLS  # noqa: E402
 from qbot.plugins import PluginApi  # noqa: E402
 
 PACKAGE_ID = "miyu-qbot"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 ext = Extension(PACKAGE_ID, VERSION)
 bridge = None
@@ -142,6 +142,36 @@ def tool_send_media(args, call):
     return Reply(text=json.dumps(result, ensure_ascii=False), data={
         "target": venue, "result": result if isinstance(result, dict) else None,
     })
+
+
+@ext.tool(
+    "qbot_quote",
+    "Quote a message in the next reply: the next outgoing message in the current QQ chat quotes the message with platform id `msg` (shown as [msg=…] in chat history). Call this before replying to quote a specific message.",
+    {
+        "type": "object",
+        "properties": {
+            "msg": {"type": "string", "description": "Platform message id of the message to quote in the current QQ chat."},
+        },
+        "required": ["msg"],
+    },
+    access="outbound",
+    venues=("private", "group"),
+    display_name={"en": "Quote QQ message", "zh": "引用 QQ 消息"},
+    subject="msg",
+)
+def tool_quote(args, call):
+    b = get_bridge()
+    msg = str(args.get("msg") or "").strip()
+    if not msg:
+        return Reply(text="msg must be a message id", error=True)
+    session = getattr(call, "session", None)
+    ok, detail = b.set_pending_quote(session, msg)
+    if not ok:
+        return Reply(text=detail, error=True)
+    return Reply(
+        text="Next message will quote msg={} ({})".format(detail["msg"], detail.get("name") or "unknown sender"),
+        data={"msg": detail["msg"], "ref": detail["ref"]},
+    )
 
 
 @ext.tool(
