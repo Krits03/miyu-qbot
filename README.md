@@ -8,8 +8,9 @@
 
 - **QQ 官方 API v2**：`Access Token` 自动获取与刷新、WebSocket 网关（Hello / Identify / Heartbeat / Resume 自动重连）、单聊 / 群聊 / 频道消息收发、被动回复 `msg_id` + `msg_seq` 去重与拆条。
 - **Miyu 场所会话桥接**：收到 QQ 消息 → `venue.session` 找到/创建会话 → `session.send` 带 `as` / `venue` 交给 AI → 订阅 `events` 流 → 把 `message.assistant` 发回 QQ 并记 `venue.delivered`。
+- **富媒体上传与发送**：支持 URL 上传、二进制直传（≤5 MiB）、分片上传（预上传 → PUT 分片 → 分片完成 → 合并）三种方式，单聊/群聊隔离；自动把 Miyu 会话里 AI 发出的图片（`blob.get`）转传为 QQ 富媒体消息。
 - **插件开发**：把 `.py` 文件放进 `MIYU_CONFIG_DIR/plugins/`，可拦截消息、处理事件、注册 Miyu 工具，支持热重载。
-- 内置工具：`qbot_status`、`qbot_send`、`qbot_reload_plugins`。
+- 内置工具：`qbot_status`、`qbot_send`、`qbot_send_media`、`qbot_reload_plugins`。
 
 ## 安装
 
@@ -42,6 +43,29 @@ qbot.app_secret = { secret = "qbot_secret" }
 设置保存后扩展会推送 `extension.config` 并自动启动网关；也可重启扩展。运行日志在 `~/.miyu/var/log/miyu-qbot/stderr`。
 
 **权限提醒**：群里默认只收到 `@机器人` 的消息（`GROUP_AT_MESSAGE_CREATE`）；要接收全量群消息（`GROUP_MESSAGE_CREATE`），需在开放平台开启「接收所有消息」并由群主授权。
+
+## 富媒体（图片 / 视频 / 语音 / 文件）
+
+`qbot/api.py` 提供完整的 QQ 官方富媒体上传 API，纯标准库实现：
+
+| 方法 | 用途 |
+|---|---|
+| `upload_url(kind, target, url, file_type)` | URL 上传，平台下载转存 |
+| `upload_data(kind, target, bytes, file_name, file_type)` | 二进制直传（base64，≤5 MiB） |
+| `upload_chunked(kind, target, bytes, file_name, file_type)` | 分片上传：`upload_prepare` → 预签名 PUT → `upload_part_finish` → `/files` 合并 |
+| `upload_media(kind, target, url=..., data=..., file_name=...)` | 统一入口，按大小自动选择直传或分片；`data` 可为原始字节、base64 或本地文件路径 |
+| `send_media(kind, target, file_info, msg_id, msg_seq)` | 以 `msg_type=7` 发送富媒体消息 |
+
+`kind` 为 `group` 或 `user`，`target` 为 `group_openid` / `user_openid`。单聊与群聊的上传接口相互隔离，不能跨场景使用 `file_info`。`file_type` 省略时按扩展名或 MIME 推断（1 图片 / 2 视频 / 3 语音 / 4 文件）；超过 5 MiB 自动走分片上传，`force_chunked=True` 可强制分片。
+
+内置工具 `qbot_send_media` 示例（给 AI 或本地调用）：
+
+```text
+qbot_send_media(target="qbot:group:<group_openid>", url="https://example.com/a.png")
+qbot_send_media(target="qbot:private:<user_openid>", data="/abs/path/report.pdf")
+```
+
+插件里可用 `api.send_media(target, url=..., data=..., file_name=...)` 或 `api.upload("group", target, ...)` 获取 `file_info`。此外，Miyu 会话里 AI 回复携带的图片块会通过 `blob.get` 读取并自动上传转发到 QQ。
 
 ## 插件开发
 

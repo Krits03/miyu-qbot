@@ -91,6 +91,46 @@ def tool_send(args, call):
 
 
 @ext.tool(
+    "qbot_send_media",
+    "Upload and send an image, video, voice or file to a QQ group or user. Provide exactly one of url, data (base64 or local file path), or file_info.",
+    {
+        "type": "object",
+        "properties": {
+            "target": {"type": "string", "description": "Venue qbot:group:<id> / qbot:private:<id>, or a bare openid."},
+            "url": {"type": "string", "description": "Public http(s) URL of the media (platform downloads it)."},
+            "data": {"type": "string", "description": "Base64 bytes or an absolute local file path."},
+            "file_info": {"type": "string", "description": "Existing file_info from a previous upload."},
+            "file_name": {"type": "string", "description": "File name, used to guess media type."},
+            "file_type": {"type": "integer", "description": "1=image, 2=video, 3=voice, 4=file; guessed from file_name if omitted."},
+            "is_private": {"type": "boolean", "description": "Treat a bare openid as a user (default group)."},
+            "force_chunked": {"type": "boolean", "description": "Force chunked upload for local data."},
+        },
+        "required": ["target"],
+    },
+    access="outbound",
+    venues=("local",),
+    display_name={"en": "Send QQ media", "zh": "发送 QQ 富媒体"},
+    subject="target",
+)
+def tool_send_media(args, call):
+    b = get_bridge()
+    target = str(args.get("target") or "").strip()
+    venue = target if target.startswith("qbot:") else (
+        "qbot:private:" + target if args.get("is_private") else "qbot:group:" + target
+    )
+    kwargs = {
+        key: args.get(key) for key in ("url", "data", "file_info", "file_name", "file_type", "force_chunked")
+        if args.get(key) is not None
+    }
+    if not any(k in kwargs for k in ("url", "data", "file_info")):
+        return Reply(text="Provide one of url, data, or file_info.", error=True)
+    result = b.send_media_to_venue(venue, **kwargs)
+    return Reply(text=json.dumps(result, ensure_ascii=False), data={
+        "target": venue, "result": result if isinstance(result, dict) else None,
+    })
+
+
+@ext.tool(
     "qbot_reload_plugins",
     "Reload miyu-qbot user plugins from the config directory.",
     {"type": "object", "properties": {}},

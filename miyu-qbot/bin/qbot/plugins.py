@@ -48,6 +48,14 @@ class PluginApi:
         """Send to a venue id ('qbot:group:<id>' / 'qbot:private:<id>') or a bare openid."""
         return self._bridge.send_to_venue(target, text, **kwargs)
 
+    def send_media(self, target, **kwargs):
+        """Upload and send rich media to a venue id; accepts url, data, file_info, file_name, file_type."""
+        return self._bridge.send_media_to_venue(target, **kwargs)
+
+    def upload(self, kind, target, **kwargs):
+        """Upload media directly: kind is 'group' or 'user', target is an openid."""
+        return self._bridge.api.upload_media(kind, target, **kwargs)
+
     def api(self, method, path, body=None, params=None):
         return self._bridge.api.call(method, path, body, params)
 

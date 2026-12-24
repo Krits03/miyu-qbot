@@ -12,8 +12,9 @@ Unlike the official `im` package (OneBot v11, personal account + NapCat), `miyu-
 
 - **QQ Official API v2**: automatic access_token refresh, WebSocket gateway (Hello / Identify / Heartbeat / Resume with auto-reconnect), private / group / channel messaging, passive replies with `msg_id` + `msg_seq` dedup and chunking.
 - **Miyu venue bridge**: QQ message → `venue.session` → `session.send` with `as` / `venue` → subscribe `events` → forward `message.assistant` back to QQ and log `venue.delivered`.
+- **Rich media upload**: URL upload, direct binary upload (<= 5 MiB) and chunked upload (prepare -> presigned PUT -> part_finish -> merge), with group/private isolation; AI images from Miyu sessions are forwarded via `blob.get`.
 - **Plugins**: drop `.py` files into `MIYU_CONFIG_DIR/plugins/` to intercept messages, handle events, and register Miyu tools; hot reload supported.
-- Built-in tools: `qbot_status`, `qbot_send`, `qbot_reload_plugins`.
+- Built-in tools: `qbot_status`, `qbot_send`, `qbot_send_media`, `qbot_reload_plugins`.
 
 ## Install
 
@@ -27,6 +28,10 @@ miyu pkg install ./miyu-qbot
 Then fill in settings for `miyu-qbot`: `qbot.app_id`, `qbot.app_secret` (secret reference), `qbot.env` (`prod` / `sandbox`), `qbot.intents` (default `1107296259`), `qbot.sandbox`, and optional `qbot.allowed` allowlist. The gateway starts automatically when credentials arrive via `extension.config`. Logs: `~/.miyu/var/log/miyu-qbot/stderr`.
 
 By default, groups only deliver `@bot` messages (`GROUP_AT_MESSAGE_CREATE`). Full group messages require enabling "receive all messages" on the platform and group owner authorization.
+
+## Rich media
+
+`qbot.api.QQApi` provides `upload_url`, `upload_data` (base64, <= 5 MiB), `upload_chunked` (prepare + presigned PUT + part_finish + merge), the unified `upload_media` (auto-selects direct vs chunked; `data` accepts bytes, base64 or a local file path), and `send_media` (`msg_type=7`). `kind` is `group` or `user`; `file_info` is scoped to that scene and cannot be reused across group/private. `file_type` is guessed from the filename when omitted (1 image, 2 video, 3 voice, 4 file). The built-in `qbot_send_media` tool and `api.send_media` / `api.upload` plugin helpers wrap these; AI image blocks are read via `blob.get` and forwarded automatically.
 
 ## Plugins
 

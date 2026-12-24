@@ -1,5 +1,6 @@
 """Bridge between QQ official bot gateway events and Miyu venue sessions."""
 
+import base64
 import json
 import os
 import re
@@ -315,6 +316,11 @@ class Bridge:
             texts = [b.get("text") for b in blocks if b.get("type") == "text" and b.get("text")]
             if texts:
                 self._deliver(session, "\n".join(texts), event.get("seq"), event.get("turn"))
+            # Forward images the AI produced (e.g. via render / image tools) to QQ.
+            for block in blocks:
+                if block.get("type") == "image" and block.get("blob"):
+                    self._deliver_blob(session, block["blob"], event.get("seq"), event.get("turn"),
+                                       block.get("media_type"))
         elif kind == "turn.ended":
             with self._lock:
                 ctx = self._reply_ctx.get(session)
@@ -394,6 +400,89 @@ class Bridge:
         except Exception as error:
             self.log("events.append venue.delivered failed: {}".format(error))
 
+    # Rich media --------------------------------------------------------
+
+    def _reply_state(self, session):
+        """Return (kind, target, ctx, use_msg_id) for a session, or None."""
+        with self._lock:
+            ctx = self._reply_ctx.get(session)
+            venue = self._by_session.get(session)
+        if not ctx or not venue:
+            return None
+        kind, target = self._target(venue)
+        if not target:
+            return None
+        use_msg_id = (ctx.get("msg_id") and time.time() - ctx["at"] <= 3600
+                      and ctx["seq"] <= MAX_REPLY_SEQ)
+        return (kind, target, ctx, use_msg_id)
+
+    def _deliver_blob(self, session, blob, line, turn, media_type=None):
+        """Read a Miyu blob and forward it to QQ as a rich media message."""
+        state = self._reply_state(session)
+        if not state:
+            return
+        kind, target, ctx, use_msg_id = state
+        if kind not in ("group", "user"):
+            return
+        try:
+            data = self.read_blob(blob, session)
+            if not data:
+                return
+            ext = ".png" if (media_type or "").endswith("png") else ".jpg"
+            self.send_media(
+                kind, target, data=data, file_name="image" + ext,
+                file_type=1,
+                msg_id=ctx["msg_id"] if use_msg_id else None,
+                msg_seq=ctx["seq"] if use_msg_id else None,
+            )
+            if use_msg_id:
+                with self._lock:
+                    ctx["seq"] += 1
+        except Exception as error:
+            self.log("forward image blob failed: {}".format(error))
+
+    def read_blob(self, blob, session=None):
+        """Read a Miyu blob in chunks via blob.get, return raw bytes."""
+        chunks = []
+        offset = 0
+        while True:
+            result = self._core("blob.get", {
+                "blob": blob, "session": session,
+                "offset": offset, "length": 524288,
+            }) or {}
+            part = base64.b64decode(result.get("data") or "") if result.get("data") else b""
+            if not part:
+                break
+            chunks.append(part)
+            offset += len(part)
+            size = result.get("size")
+            if size is not None and offset >= int(size):
+                break
+        return b"".join(chunks)
+
+    def send_media(self, kind, target, url=None, data=None, file_name=None,
+                   file_type=None, msg_id=None, msg_seq=None, srv_send_msg=False,
+                   force_chunked=False, file_info=None):
+        """Upload (if needed) and send a rich media message to a QQ group or user."""
+        if not file_info:
+            uploaded = self.api.upload_media(
+                kind, target, url=url, data=data, file_name=file_name,
+                file_type=file_type, srv_send_msg=srv_send_msg, force_chunked=force_chunked,
+            ) or {}
+            if srv_send_msg:
+                return uploaded
+            file_info = uploaded.get("file_info")
+            if not file_info:
+                raise ApiError(40093001, "upload returned no file_info")
+        return self.api.send_media(kind, target, file_info, msg_id=msg_id, msg_seq=msg_seq)
+
+    def send_media_to_venue(self, venue, **kwargs):
+        """Upload and send media to a venue id like qbot:group:<id>."""
+        kind, target = self._target(venue)
+        if kind not in ("group", "user") or not target:
+            raise ValueError("rich media requires qbot:group:<id> or qbot:private:<id>")
+        return self.send_media(kind, target, **kwargs)
+
 
 BUILTIN_TOOLS = [
     {
@@ -420,6 +509,28 @@ BUILTIN_TOOLS = [
         "access": "outbound",
         "venues": ["local"],
         "display_name": {"en": "Send QQ message", "zh": "发送 QQ 消息"},
+        "subject": "target",
+    },
+    {
+        "name": "qbot_send_media",
+        "description": "Upload and send an image, video, voice or file to a QQ group or user. Provide exactly one of url, data (base64 or local file path), or file_info.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Venue qbot:group:<id> / qbot:private:<id>, or a bare openid."},
+                "url": {"type": "string", "description": "Public http(s) URL of the media (platform downloads it)."},
+                "data": {"type": "string", "description": "Base64 bytes or an absolute local file path."},
+                "file_info": {"type": "string", "description": "Existing file_info from a previous upload."},
+                "file_name": {"type": "string", "description": "File name, used to guess media type."},
+                "file_type": {"type": "integer", "description": "1=image, 2=video, 3=voice, 4=file; guessed from file_name if omitted."},
+                "is_private": {"type": "boolean", "description": "Treat a bare openid as a user (default group)."},
+                "force_chunked": {"type": "boolean", "description": "Force chunked upload for local data."},
+            },
+            "required": ["target"],
+        },
+        "access": "outbound",
+        "venues": ["local"],
+        "display_name": {"en": "Send QQ media", "zh": "发送 QQ 富媒体"},
         "subject": "target",
     },
     {
