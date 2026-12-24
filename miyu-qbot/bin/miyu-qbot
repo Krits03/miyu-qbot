@@ -15,7 +15,7 @@ from qbot.bridge import Bridge, BUILTIN_TOOLS  # noqa: E402
 from qbot.plugins import PluginApi  # noqa: E402
 
 PACKAGE_ID = "miyu-qbot"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 
 ext = Extension(PACKAGE_ID, VERSION)
 bridge = None

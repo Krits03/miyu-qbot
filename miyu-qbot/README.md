@@ -1,4 +1,4 @@
-# miyu-qbot
+# miyu-qbot — QQ 官方机器人接入
 
 让 [Miyu](https://github.com/miyu-agent/miyu) 接入 **QQ 开放平台官方机器人（API v2）** 的软件包，带插件系统。
 

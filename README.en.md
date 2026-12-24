@@ -2,7 +2,7 @@
   <a href="README.md">简体中文</a> | English
 </p>
 
-# miyu-qbot
+# miyu-qbot — QQ Official Bot Integration
 
 A [Miyu](https://github.com/miyu-agent/miyu) package that connects Miyu to **QQ Official Bot API v2**, with a plugin system.
 
