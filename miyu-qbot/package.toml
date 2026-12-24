@@ -1,0 +1,67 @@
+[package]
+protocol = [1, 1]
+version = "0.1.0"
+name = { en = "QQ Official Bot", zh = "QQ 官方机器人" }
+summary = { en = "Connect Miyu to QQ official bots via API v2, with plugins.", zh = "通过 QQ 开放平台官方机器人 API v2 把 Miyu 接入 QQ 单聊、群聊与频道，支持插件开发。" }
+author = "Krits03"
+upstream = "https://github.com/Krits03/miyu-qbot"
+license = "MIT"
+icon = "message-circle"
+
+[command]
+name = "qbot"
+program = "miyu-qbot"
+about = { en = "QQ official bot bridge extension", zh = "QQ 官方机器人桥接扩展" }
+
+[process]
+args = ["serve"]
+start = "always"
+capabilities = ["act_for_external", "sessions.drive", "events.read", "events.write", "tools", "network"]
+
+[check]
+args = ["check"]
+
+[connection]
+platform = "qbot"
+sessions = { en = "QQ Bot", zh = "QQ 官方机器人" }
+
+[settings.app_id]
+type = "text"
+max = 64
+name = { en = "AppID", zh = "机器人 AppID" }
+description = { en = "AppID from the QQ Open Platform.", zh = "QQ 开放平台管理端获得的机器人 AppID。" }
+
+[settings.app_secret]
+type = "secret"
+name = { en = "AppSecret", zh = "机器人 AppSecret" }
+description = { en = "AppSecret from the QQ Open Platform, stored in the secrets file.", zh = "QQ 开放平台管理端获得的 AppSecret，保存在密钥文件中。" }
+
+[settings.env]
+type = "option"
+choices = ["prod", "sandbox"]
+default = "prod"
+applies = "restart"
+name = { en = "Environment", zh = "运行环境" }
+description = { en = "Production or sandbox gateway.", zh = "正式环境或沙箱环境。" }
+
+[settings.intents]
+type = "int"
+min = 0
+default = 1107296259
+applies = "restart"
+name = { en = "Gateway intents", zh = "事件订阅 Intents" }
+description = { en = "Bitmask of gateway intents; default subscribes GUILDS, GUILD_MEMBERS, GROUP_AND_C2C_EVENT and PUBLIC_GUILD_MESSAGES.", zh = "网关事件订阅位掩码；默认订阅 GUILDS、GUILD_MEMBERS、GROUP_AND_C2C_EVENT 与 PUBLIC_GUILD_MESSAGES。" }
+
+[settings.sandbox]
+type = "bool"
+default = false
+applies = "restart"
+name = { en = "Miyu session sandbox", zh = "Miyu 会话沙盒" }
+description = { en = "Keep venue sessions sandboxed; turn off to let the AI run with full session permissions.", zh = "是否让场所会话保持沙盒；关闭后 AI 按会话权限级别运行。" }
+
+[settings.allowed]
+type = "text"
+max = 1000
+applies = "now"
+name = { en = "Allowed openids", zh = "允许的 openid" }
+description = { en = "Comma-separated group_openid / user_openid allowlist; empty allows all.", zh = "逗号分隔的 group_openid / user_openid 白名单；留空表示不限制。" }

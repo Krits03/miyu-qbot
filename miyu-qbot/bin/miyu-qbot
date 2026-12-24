@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+"""miyu-qbot: QQ official bot (API v2) bridge extension for Miyu.
+
+Started by the Miyu core as `miyu-qbot serve` over stdio JSON-RPC 2.0.
+"""
+
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from miyu_ext import Extension, Reply  # noqa: E402
+from qbot.bridge import Bridge, BUILTIN_TOOLS  # noqa: E402
+from qbot.plugins import PluginApi  # noqa: E402
+
+PACKAGE_ID = "miyu-qbot"
+VERSION = "0.1.0"
+
+ext = Extension(PACKAGE_ID, VERSION)
+bridge = None
+
+
+def log(message):
+    print("{}: {}".format(PACKAGE_ID, message), file=sys.stderr, flush=True)
+
+
+def get_bridge():
+    global bridge
+    if bridge is None:
+        bridge = Bridge(ext, ext.config, log=log)
+    return bridge
+
+
+# ---------------------------------------------------------------------------
+# Built-in tools
+# ---------------------------------------------------------------------------
+
+@ext.tool(
+    "qbot_status",
+    "Show QQ official bot gateway status and active venues.",
+    {"type": "object", "properties": {}},
+    access="read",
+    venues=("local",),
+    clicall=True,
+    display_name={"en": "QQ Bot status", "zh": "QQ 机器人状态"},
+)
+def tool_status(args, call):
+    b = get_bridge()
+    gw = b.gateway
+    status = {
+        "app_id": b.api.app_id,
+        "env": b.api.env,
+        "connected": bool(gw and gw.ready.is_set()),
+        "bot_id": gw.bot_id if gw else None,
+        "session_id": getattr(gw, "session_id", None),
+        "venues": sorted(b._sessions.keys()),
+        "plugins": [p["name"] for p in b.plugins.plugins],
+    }
+    return Reply(text=json.dumps(status, ensure_ascii=False, indent=2), data=status)
+
+
+@ext.tool(
+    "qbot_send",
+    "Proactively send a message to a QQ group or user via the official bot API.",
+    {
+        "type": "object",
+        "properties": {
+            "target": {"type": "string", "description": "Venue qbot:group:<id> / qbot:private:<id>, or a bare openid."},
+            "text": {"type": "string", "description": "Message text."},
+            "is_private": {"type": "boolean", "description": "Treat a bare openid as a user (default group)."},
+        },
+        "required": ["target", "text"],
+    },
+    access="outbound",
+    venues=("local",),
+    display_name={"en": "Send QQ message", "zh": "发送 QQ 消息"},
+    subject="target",
+)
+def tool_send(args, call):
+    b = get_bridge()
+    target = str(args.get("target") or "").strip()
+    text = str(args.get("text") or "")
+    if target.startswith("qbot:"):
+        venue = target
+    elif args.get("is_private"):
+        venue = "qbot:private:" + target
+    else:
+        venue = "qbot:group:" + target
+    results = b.send_to_venue(venue, text)
+    return Reply(text="Sent {} chunk(s) to {}.".format(len(results), venue))
+
+
+@ext.tool(
+    "qbot_reload_plugins",
+    "Reload miyu-qbot user plugins from the config directory.",
+    {"type": "object", "properties": {}},
+    access="read",
+    venues=("local",),
+    display_name={"en": "Reload plugins", "zh": "重载插件"},
+)
+def tool_reload(args, call):
+    b = get_bridge()
+    b._load_plugins()
+    return Reply(text="Loaded {} plugin(s): {}".format(
+        len(b.plugins.plugins), ", ".join(p["name"] for p in b.plugins.plugins) or "none"))
+
+
+# ---------------------------------------------------------------------------
+# Core notifications
+# ---------------------------------------------------------------------------
+
+@ext.on("event")
+def on_event(params):
+    b = get_bridge()
+    b.on_event(params)
+
+
+@ext.on_config
+def on_config(changed):
+    global bridge
+    b = get_bridge()
+    b.config.update({k: v for k, v in changed.items() if v is not None})
+    for k, v in changed.items():
+        if v is None:
+            b.config.pop(k, None)
+    # Credentials can be supplied later on the settings screen.
+    b.api.app_id = b.setting("app_id", "")
+    b.api.app_secret = b.setting("app_secret", "")
+    env = b.setting("env", "prod")
+    b.api.env = env
+    from qbot.api import SANDBOX_API, PROD_API
+    b.api.base = SANDBOX_API if env == "sandbox" else PROD_API
+    if b.gateway is None and b.api.app_id and b.api.app_secret:
+        b.start()
+
+
+@ext.ready
+def on_ready():
+    b = get_bridge()
+    b.start()
+
+
+def main(argv):
+    args = argv[1:]
+    if args == ["serve"]:
+        ext.run()
+        return 0
+    if args == ["check"]:
+        # `[check]` expects one JSON problem object per line, or no output at all.
+        return 0
+    if args in (["--help"], ["-h"], []):
+        print("Usage: miyu qbot serve|check")
+        print("QQ official bot bridge for Miyu. Configure qbot.app_id and qbot.app_secret in settings.")
+        return 0
+    print("unknown arguments: {}".format(" ".join(args)), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -12,5 +12,5 @@ jobs:
     permissions:
       contents: write
     with:
-      package: my-package   # 改这里：包的编号，打进 .miyu 的文件夹就叫这个名字
-      folder: my-package    # 改这里：包文件夹在仓库里的位置，照模板的做法和编号同名
+      package: miyu-qbot   # 包的编号，打进 .miyu 的文件夹就叫这个名字
+      folder: miyu-qbot    # 包文件夹在仓库里的位置，和编号同名

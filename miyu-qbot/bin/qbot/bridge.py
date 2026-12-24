@@ -1,0 +1,433 @@
+"""Bridge between QQ official bot gateway events and Miyu venue sessions."""
+
+import json
+import os
+import re
+import threading
+import time
+from collections import OrderedDict
+from datetime import datetime, timezone
+
+from .api import ApiError, QQApi
+from .gateway import GatewayClient
+from .plugins import PluginManager
+
+PLATFORM = "qbot"
+MAX_CHUNK = 1500
+MAX_DEDUP = 5000
+MAX_REPLY_SEQ = 5
+
+INTENTS_DEFAULT = 1107296259  # GUILDS | GUILD_MEMBERS | GROUP_AND_C2C_EVENT | PUBLIC_GUILD_MESSAGES
+
+
+class Bridge:
+    def __init__(self, ext, config, log=None):
+        self.ext = ext
+        self.config = dict(config or {})
+        self.log = log or (lambda msg: None)
+        self.api = QQApi(
+            self.config.get("qbot.app_id", ""),
+            self.config.get("qbot.app_secret", ""),
+            self.config.get("qbot.env", "prod"),
+            log=self.log,
+        )
+        self.plugins = PluginManager(self)
+        self.gateway = None
+        self._lock = threading.RLock()
+        self._sessions = {}        # venue -> session id
+        self._subscribed = {}      # session id -> last seq seen
+        self._by_session = {}      # session id -> venue
+        self._reply_ctx = {}       # session id -> {"msg_id", "seq", "at", "kind", "target"}
+        self._dedup = OrderedDict()
+        self._disabled = False
+        self._started = False
+
+    # Config helpers ----------------------------------------------------
+
+    def setting(self, key, default=None):
+        return self.config.get("qbot." + key, default)
+
+    @property
+    def allowed(self):
+        raw = str(self.setting("allowed", "") or "")
+        return {item.strip() for item in re.split(r"[,;\n]", raw) if item.strip()}
+
+    def is_allowed(self, venue):
+        targets = self.allowed
+        if not targets:
+            return True
+        parts = venue.split(":")
+        return venue in targets or (len(parts) >= 3 and parts[2] in targets)
+
+    # Startup -----------------------------------------------------------
+
+    def start(self):
+        with self._lock:
+            if self._started:
+                return bool(self.gateway)
+            self._started = True
+        self._load_plugins()
+        if not self.api.app_id or not self.api.app_secret:
+            self.log("not starting gateway: set qbot.app_id and qbot.app_secret first")
+            self._started = False
+            return False
+        try:
+            self.api.token()
+        except Exception as error:
+            self.log("cannot obtain access_token: {}".format(error))
+            self._started = False
+            return False
+        intents = self.setting("intents", INTENTS_DEFAULT)
+        try:
+            intents = int(intents)
+        except (TypeError, ValueError):
+            intents = INTENTS_DEFAULT
+        self.gateway = GatewayClient(
+            self.api, intents, self.on_dispatch, on_ready=self.on_ready, log=self.log
+        )
+        threading.Thread(target=self.gateway.run, name="qbot-gateway", daemon=True).start()
+        return True
+
+    def stop(self):
+        if self.gateway:
+            self.gateway.stop()
+        self.plugins.unload()
+        self._started = False
+
+    def _load_plugins(self):
+        paths = []
+        app_dir = os.environ.get("MIYU_APP_DIR")
+        config_dir = os.environ.get("MIYU_CONFIG_DIR")
+        if app_dir:
+            paths.append(os.path.join(app_dir, "plugins"))
+        if config_dir:
+            paths.append(os.path.join(config_dir, "plugins"))
+        self.plugins.load(paths)
+
+    def refresh_tools(self):
+        """Re-register built-in tools plus tools contributed by plugins."""
+        specs = list(getattr(self.ext, "_tools", None) or BUILTIN_TOOLS)
+        handlers = getattr(self.ext, "_tool_handlers", None)
+        for item in self.plugins.tools():
+            spec = {k: v for k, v in item.items() if not k.startswith("_")}
+            spec.setdefault("access", "read")
+            spec.setdefault("venues", ["local"])
+            specs.append(spec)
+            name = spec.get("name")
+            if name and handlers is not None:
+                handlers[name] = (lambda nm: lambda args, call: self.plugins.call_tool(nm, args, call))(name)
+        try:
+            self.ext.call("provide", {"tools": specs}, timeout=15.0)
+        except Exception as error:
+            self.log("provide failed: {}".format(error))
+
+    # Venue helpers -----------------------------------------------------
+
+    def venue_from_event(self, event, d=None):
+        """Map a QQ gateway event to (venue, kind, peer, text, msg_id, sender, meta)."""
+        d = d if d is not None else {}
+        if event == "C2C_MESSAGE_CREATE":
+            author = d.get("author") or {}
+            peer = author.get("user_openid") or author.get("id")
+            return ("qbot:private:" + str(peer), "private", str(peer),
+                    d.get("content") or "", d.get("id"),
+                    {"id": "qbot:" + str(peer), "name": author.get("username") or "", "role": "member"},
+                    d)
+        if event in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
+            group = d.get("group_openid") or d.get("group_id")
+            author = d.get("author") or {}
+            member = author.get("member_openid") or author.get("id")
+            role = author.get("member_role") or "member"
+            return ("qbot:group:" + str(group), "group", None,
+                    d.get("content") or "", d.get("id"),
+                    {"id": "qbot:" + str(member), "name": author.get("member_nickname") or author.get("username") or "",
+                     "role": "manager" if role in ("owner", "admin") else "member", "member_role": role},
+                    d)
+        if event in ("AT_MESSAGE_CREATE", "MESSAGE_CREATE"):
+            channel = d.get("channel_id")
+            author = d.get("author") or {}
+            return ("qbot:channel:" + str(channel), "group", None,
+                    d.get("content") or "", d.get("id"),
+                    {"id": "qbot:" + str(author.get("id") or ""), "name": author.get("username") or "", "role": "member"},
+                    d)
+        if event == "DIRECT_MESSAGE_CREATE":
+            author = d.get("author") or {}
+            peer = author.get("id")
+            return ("qbot:private:" + str(peer), "private", str(peer),
+                    d.get("content") or "", d.get("id"),
+                    {"id": "qbot:" + str(peer), "name": author.get("username") or "", "role": "member"},
+                    d)
+        return None
+
+    def _core(self, method, params, timeout=15.0):
+        return self.ext.call(method, params, timeout=timeout)
+
+    def session_for_venue(self, venue):
+        with self._lock:
+            return self._sessions.get(venue)
+
+    def ensure_session(self, venue, kind, peer):
+        with self._lock:
+            if venue in self._sessions:
+                return self._sessions[venue]
+            params = {"venue": venue, "kind": kind}
+            if kind == "private":
+                params["peer"] = peer
+            sandbox = self.setting("sandbox", False)
+            if sandbox is False:
+                params["sandbox"] = False
+            result = self._core("venue.session", params) or {}
+            session = result.get("session")
+            if session:
+                self._sessions[venue] = session
+                self._by_session[session] = venue
+                self._subscribe(session)
+            return session
+
+    def _subscribe(self, session):
+        if session in self._subscribed:
+            return
+        try:
+            self._core("subscribe", {"stream": "events", "session": session})
+            self._subscribed[session] = 0
+        except Exception as error:
+            self.log("subscribe {} failed: {}".format(session, error))
+
+    def subscribe_existing(self):
+        try:
+            result = self._core("venue.sessions", {}) or {}
+        except Exception as error:
+            self.log("venue.sessions failed: {}".format(error))
+            return
+        for item in result.get("sessions") or []:
+            venue, session = item.get("venue"), item.get("session")
+            if venue and session and str(venue).startswith(PLATFORM + ":"):
+                with self._lock:
+                    self._sessions[venue] = session
+                    self._by_session[session] = venue
+                self._subscribe(session)
+
+    # Incoming ----------------------------------------------------------
+
+    def on_ready(self, data):
+        self.log("bot ready, id={}, loading existing venue sessions".format(self.gateway.bot_id))
+        threading.Thread(target=self.subscribe_existing, daemon=True).start()
+
+    def on_dispatch(self, event, data, message):
+        if event and "MESSAGE" in event and not event.startswith("MESSAGE_AUDIT"):
+            self.on_message_event(event, data or {}, message)
+        else:
+            ctx = {"event": event, "data": data, "bot_id": self.gateway.bot_id if self.gateway else None}
+            self.plugins.dispatch_event(ctx)
+
+    def on_message_event(self, event, data, message):
+        mapped = self.venue_from_event(event, data)
+        if not mapped:
+            return
+        venue, kind, peer, text, msg_id, sender, raw = mapped
+        if not self.is_allowed(venue):
+            return
+        # Dedup by platform message id (+ sequence if present)
+        key = "{}#{}#{}".format(venue, msg_id, raw.get("msg_seq") or "")
+        with self._lock:
+            if key in self._dedup:
+                return
+            self._dedup[key] = time.time()
+            if len(self._dedup) > MAX_DEDUP:
+                self._dedup.popitem(last=False)
+        ctx = {
+            "event": event, "venue": venue, "kind": "private" if kind == "private" else "group",
+            "sender": sender, "text": text, "msg_id": msg_id, "data": raw,
+            "bot_id": self.gateway.bot_id if self.gateway else None,
+            "reply": lambda body, **kw: self.send_to_venue(venue, body, msg_id=msg_id, **kw),
+        }
+        action, reply_text, pass_through = self.plugins.dispatch_message(ctx)
+        if action == "ignore":
+            return
+        if action == "reply" and reply_text:
+            self.send_to_venue(venue, reply_text, msg_id=msg_id)
+            if not pass_through:
+                return
+        session = self.ensure_session(venue, kind, peer)
+        if not session:
+            self.log("no session for venue {}".format(venue))
+            return
+        with self._lock:
+            self._reply_ctx[session] = {
+                "msg_id": msg_id, "seq": 1, "at": time.time(), "venue": venue,
+                "target": self._target(venue), "kind": kind,
+            }
+        body = self._venue_body(event, raw, sender, message)
+        params = {
+            "session": session,
+            "text": text or ("[{}]".format(event.lower())),
+            "as": {
+                "external": sender["id"],
+                "role": sender.get("role", "member"),
+                "trusted": False,
+            },
+            "venue": body,
+        }
+        try:
+            self._core("session.send", params)
+        except Exception as error:
+            self.log("session.send failed for {}: {}".format(venue, error))
+
+    def _venue_body(self, event, raw, sender, message):
+        body = {
+            "msg": str(raw.get("id") or ""),
+            "name": (sender.get("name") or "")[:64],
+            "sent": raw.get("timestamp"),
+        }
+        if event in ("GROUP_AT_MESSAGE_CREATE", "AT_MESSAGE_CREATE"):
+            body["mentions_me"] = True
+        elif event in ("GROUP_MESSAGE_CREATE", "MESSAGE_CREATE"):
+            mentions = raw.get("mentions") or []
+            body["mentions_me"] = any(
+                (m.get("is_you") or (self.gateway and m.get("id") == self.gateway.bot_id))
+                for m in mentions
+            )
+            body["mentions"] = ["qbot:" + str(m.get("member_openid") or m.get("id")) for m in mentions]
+        media = []
+        for item in raw.get("attachments") or []:
+            content_type = str(item.get("content_type") or "")
+            kind = ("image" if content_type.startswith("image/") else
+                    "voice" if content_type.startswith("voice") or content_type == "voice" else
+                    "video" if content_type.startswith("video/") else "file")
+            media.append({"kind": kind, "id": item.get("url") or item.get("filename") or "",
+                          "name": item.get("filename"), "size": item.get("size"), "shown": True})
+        if media:
+            body["media"] = media
+        return body
+
+    # Outgoing (Miyu event push -> QQ) ----------------------------------
+
+    def on_event(self, params):
+        """Handle the `event` notification pushed by the Miyu core."""
+        session = params.get("session")
+        event = params.get("event") or {}
+        if not session or not event or self._disabled:
+            return
+        kind = event.get("kind")
+        if kind == "message.assistant":
+            body = event.get("body") or {}
+            blocks = body.get("blocks") or []
+            texts = [b.get("text") for b in blocks if b.get("type") == "text" and b.get("text")]
+            if texts:
+                self._deliver(session, "\n".join(texts), event.get("seq"), event.get("turn"))
+        elif kind == "turn.ended":
+            with self._lock:
+                ctx = self._reply_ctx.get(session)
+                if ctx and time.time() - ctx["at"] > 3600:
+                    self._reply_ctx.pop(session, None)
+
+    def _target(self, venue):
+        parts = str(venue).split(":")
+        if len(parts) >= 3:
+            return (parts[1], parts[2])
+        return (None, None)
+
+    def send_to_venue(self, venue, text, msg_id=None, msg_seq=None, **kwargs):
+        kind, target = self._target(venue)
+        if not target:
+            raise ValueError("bad venue: " + str(venue))
+        return self._send_chunked(kind, target, text, msg_id=msg_id, msg_seq=msg_seq, **kwargs)
+
+    def _send_chunked(self, kind, target, text, msg_id=None, msg_seq=None, is_wakeup=False):
+        text = str(text or "")
+        if not text.strip():
+            return []
+        chunks = [text[i:i + MAX_CHUNK] for i in range(0, len(text), MAX_CHUNK)]
+        results = []
+        seq = msg_seq or 1
+        for chunk in chunks:
+            try:
+                if kind == "group":
+                    result = self.api.send_group(target, chunk, msg_id=msg_id, msg_seq=seq if msg_id else None)
+                elif kind == "channel":
+                    result = self.api.send_channel(target, chunk, msg_id=msg_id)
+                else:
+                    result = self.api.send_user(target, chunk, msg_id=msg_id,
+                                                msg_seq=seq if msg_id else None, is_wakeup=is_wakeup)
+                results.append(result)
+            except ApiError as error:
+                self.log("send to {}:{} failed: {}".format(kind, target, error))
+                break
+            seq += 1
+        return results
+
+    def _deliver(self, session, text, line, turn):
+        with self._lock:
+            ctx = self._reply_ctx.get(session)
+            venue = self._by_session.get(session)
+        if not ctx or not venue:
+            return
+        kind, target = self._target(venue)
+        if not target:
+            return
+        # Passive reply only while within 60 min and under the per-message limit
+        now = time.time()
+        use_msg_id = ctx.get("msg_id") and now - ctx["at"] <= 3600 and ctx["seq"] <= MAX_REPLY_SEQ
+        results = self._send_chunked(
+            kind, target, text,
+            msg_id=ctx["msg_id"] if use_msg_id else None,
+            msg_seq=ctx["seq"] if use_msg_id else None,
+        )
+        if use_msg_id:
+            with self._lock:
+                ctx["seq"] += len(results) + 1
+        sent_id = None
+        if results and isinstance(results[0], dict):
+            sent_id = results[0].get("id")
+        try:
+            self._core("events.append", {
+                "session": session,
+                "kind": "venue.delivered",
+                "body": {
+                    "line": line,
+                    "turn": turn,
+                    "to": [ctx.get("venue") or venue],
+                    "msg": sent_id or "",
+                    "text": text[:4000],
+                },
+            })
+        except Exception as error:
+            self.log("events.append venue.delivered failed: {}".format(error))
+
+
+BUILTIN_TOOLS = [
+    {
+        "name": "qbot_status",
+        "description": "Show QQ official bot gateway status and active venues.",
+        "input_schema": {"type": "object", "properties": {}},
+        "access": "read",
+        "venues": ["local"],
+        "clicall": True,
+        "display_name": {"en": "QQ Bot status", "zh": "QQ 机器人状态"},
+    },
+    {
+        "name": "qbot_send",
+        "description": "Proactively send a message to a QQ group or user via the official bot API.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Venue qbot:group:<id> / qbot:private:<id>, or a bare openid."},
+                "text": {"type": "string", "description": "Message text."},
+                "is_private": {"type": "boolean", "description": "Treat a bare openid as a user (default group)."},
+            },
+            "required": ["target", "text"],
+        },
+        "access": "outbound",
+        "venues": ["local"],
+        "display_name": {"en": "Send QQ message", "zh": "发送 QQ 消息"},
+        "subject": "target",
+    },
+    {
+        "name": "qbot_reload_plugins",
+        "description": "Reload miyu-qbot user plugins from the config directory.",
+        "input_schema": {"type": "object", "properties": {}},
+        "access": "read",
+        "venues": ["local"],
+        "display_name": {"en": "Reload plugins", "zh": "重载插件"},
+    },
+]
