@@ -8,7 +8,7 @@
 
 - **QQ 官方 API v2**：`Access Token` 自动获取与刷新、单聊 / 群聊 / 频道消息收发、被动回复 `msg_id` + `msg_seq` 去重与拆条。
 - **两种传输方式**：WebSocket 网关（Hello / Identify / Heartbeat / Resume 自动重连）或 HTTP **Webhook 回调**（Ed25519 验签、`op=13` 回调地址校验、`op=0` 事件 ACK、`op=1` 心跳回包、事件去重）。
-- **Miyu 场所会话桥接**：每个 QQ 群 / 私聊对应一个 **新建的 Miyu 聊天会话**（首次来消息时通过 `venue.session` 创建并记录，之后一直沿用同一会话，聊天记录按该会话存储）；重启后通过 `venue.sessions` 恢复映射，会话被删或日志损坏时自动新建一个。消息经 `session.send` 带 `as` / `venue` 交给 AI，订阅 `events` 流，把 `message.assistant` 发回 QQ 并记 `venue.delivered`。
+- **Miyu 场所会话桥接**：每个 QQ 群 / 私聊对应一个 **新建的 Miyu 聊天会话**（首次来消息时通过 `venue.session` 创建并记录，之后一直沿用同一会话，聊天记录按该会话存储）；可用 `miyu-qbot.session_idle_minutes` 设置空闲多久后开新会话（默认 `0` 表示始终沿用同一个会话、不新开）；重启后通过 `venue.sessions` 恢复映射，会话被删或日志损坏时自动新建一个。消息经 `session.send` 带 `as` / `venue` 交给 AI，订阅 `events` 流，把 `message.assistant` 发回 QQ 并记 `venue.delivered`。
 - **富媒体上传与发送**：支持 URL 上传、二进制直传（≤5 MiB）、分片上传（预上传 → PUT 分片 → 分片完成 → 合并）三种方式，单聊/群聊隔离；自动把 Miyu 会话里 AI 发出的图片（`blob.get`）转传为 QQ 富媒体消息。
 - **插件开发**：把 `.py` 文件放进 `MIYU_CONFIG_DIR/plugins/`，可拦截消息、处理事件、注册 Miyu 工具，支持热重载。
 - **扫码授权接入**：手机 QQ 扫码自动获取 `AppID` / `AppSecret`（无需手抄凭据），纯标准库实现 AES-256-GCM 解密与 QR 码生成，凭据以 `0600` 权限存到 `MIYU_CONFIG_DIR/credentials.json`。
@@ -32,6 +32,7 @@ miyu pkg install ./miyu-qbot     # 批准 act_for_external / sessions.drive / ev
 | `miyu-qbot.env` | `prod`（默认，`https://api.bot.qq.com`）或 `sandbox` |
 | `miyu-qbot.intents` | 网关事件订阅位掩码，默认 `1107296259`（`GUILDS \| GUILD_MEMBERS \| GROUP_AND_C2C_EVENT \| PUBLIC_GUILD_MESSAGES`） |
 | `miyu-qbot.sandbox` | 是否保持 Miyu 场所会话沙盒，默认 `false` |
+| `miyu-qbot.session_idle_minutes` | 同一 QQ 群 / 私聊空闲多少分钟后，下一条消息新建 Miyu 聊天会话；`0`（默认）表示始终沿用同一个会话，不新开 |
 | `miyu-qbot.allowed` | 可选，`group_openid` / `user_openid` 白名单，逗号分隔，留空不限制 |
 | `miyu-qbot.transport` | `websocket`（默认）或 `webhook` |
 | `miyu-qbot.webhook_host` | Webhook 监听地址，默认 `0.0.0.0` |

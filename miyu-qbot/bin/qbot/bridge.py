@@ -106,6 +106,7 @@ class Bridge:
         self._subscribed = {}      # session id -> last seq seen
         self._by_session = {}      # session id -> venue
         self._reply_ctx = {}       # session id -> {"msg_id", "seq", "at", "kind", "target"}
+        self._last_message = {}    # venue -> time.monotonic() of the last message
         self._dedup = OrderedDict()
         self._disabled = False
         self._started = False
@@ -360,6 +361,36 @@ class Bridge:
         with self._lock:
             return self._sessions.get(venue)
 
+    def session_idle_minutes(self):
+        """Idle minutes before a venue starts a new chat session (0 = never)."""
+        try:
+            minutes = int(self.setting("session_idle_minutes", 0) or 0)
+        except (TypeError, ValueError):
+            minutes = 0
+        return max(0, minutes)
+
+    def _session_for_message(self, venue, kind, peer):
+        """Return the session for this venue, opening a fresh one after idle time.
+
+        `session_idle_minutes = 0` (the default) keeps every QQ group / private
+        chat in one single Miyu chat session. With a positive value, a message
+        arriving after that many minutes without messages starts a new Miyu
+        chat session for the venue; the old session stays in Miyu's list.
+        """
+        now = time.monotonic()
+        idle_minutes = self.session_idle_minutes()
+        with self._lock:
+            previous = self._last_message.get(venue)
+            self._last_message[venue] = now
+            current = self._sessions.get(venue)
+        if (idle_minutes > 0 and previous is not None and current
+                and now - previous >= idle_minutes * 60):
+            self.log("starting a new Miyu chat session for {} after {} minute(s) idle".format(
+                venue, idle_minutes))
+            self._forget_session(venue, current)
+            return self.ensure_session(venue, kind, peer, fresh=True)
+        return self.ensure_session(venue, kind, peer)
+
     def ensure_session(self, venue, kind, peer, fresh=False):
         """Return the Miyu chat session for a QQ venue, creating it on first contact.
 
@@ -473,7 +504,7 @@ class Bridge:
             self.send_to_venue(venue, reply_text, msg_id=msg_id)
             if not pass_through:
                 return
-        session = self.ensure_session(venue, kind, peer)
+        session = self._session_for_message(venue, kind, peer)
         if not session:
             self.log("no session for venue {}".format(venue))
             return

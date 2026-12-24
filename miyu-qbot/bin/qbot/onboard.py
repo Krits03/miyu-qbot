@@ -46,7 +46,7 @@ def _portal_post(path, payload, timeout=10.0):
     req = urllib.request.Request(url, data=data, headers={
         "Content-Type": "application/json",
         "Accept": "application/json",  # q.qq.com returns an anti-bot JS page otherwise
-        "User-Agent": "miyu-qbot/1.1.2",
+        "User-Agent": "miyu-qbot/1.1.3",
     }, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:

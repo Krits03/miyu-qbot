@@ -12,7 +12,7 @@ Unlike the official `im` package (OneBot v11, personal account + NapCat), `miyu-
 
 - **WebSocket gateway**: Hello / Identify / Heartbeat / Resume with auto-reconnect.
 - **Webhook callbacks**: Ed25519 signature verification, op=13 callback validation, op=0 event ACK, op=1 heartbeat reply and event-id dedup.
-- **Miyu venue bridge**: each QQ group / private chat maps to one newly created Miyu chat session (created via `venue.session` on the first message, reused afterwards so chat records are stored in that session; recovered from `venue.sessions` on restart and recreated if deleted). Messages go through `session.send` with `as` / `venue`, `events` are subscribed, and `message.assistant` is forwarded back to QQ with `venue.delivered` logged.
+- **Miyu venue bridge**: each QQ group / private chat maps to one newly created Miyu chat session (created via `venue.session` on the first message, reused afterwards so chat records are stored in that session; `miyu-qbot.session_idle_minutes` can start a new session after that many idle minutes, default `0` keeps everything in one session; recovered from `venue.sessions` on restart and recreated if deleted). Messages go through `session.send` with `as` / `venue`, `events` are subscribed, and `message.assistant` is forwarded back to QQ with `venue.delivered` logged.
 - **Rich media upload**: URL upload, direct binary upload (<= 5 MiB) and chunked upload (prepare -> presigned PUT -> part_finish -> merge), with group/private isolation; AI images from Miyu sessions are forwarded via `blob.get`.
 - **Plugins**: drop `.py` files into `MIYU_CONFIG_DIR/plugins/` to intercept messages, handle events, and register Miyu tools; hot reload supported.
 - **QR scan-to-bind**: scan with mobile QQ to obtain AppID/AppSecret automatically; pure-stdlib AES-256-GCM and QR generation, credentials saved as `0600` in `MIYU_CONFIG_DIR/credentials.json`.
@@ -27,7 +27,7 @@ miyu pkg info ./miyu-qbot
 miyu pkg install ./miyu-qbot
 ```
 
-Then fill in settings for `miyu-qbot`: `miyu-qbot.app_id`, `miyu-qbot.app_secret` (secret reference), `miyu-qbot.env` (`prod` / `sandbox`), `miyu-qbot.intents` (default `1107296259`), `miyu-qbot.sandbox`, and optional `miyu-qbot.allowed` allowlist. The gateway starts automatically when credentials arrive via `extension.config`. Logs: `~/.miyu/var/log/miyu-qbot/stderr`.
+Then fill in settings for `miyu-qbot`: `miyu-qbot.app_id`, `miyu-qbot.app_secret` (secret reference), `miyu-qbot.env` (`prod` / `sandbox`), `miyu-qbot.intents` (default `1107296259`), `miyu-qbot.sandbox`, `miyu-qbot.session_idle_minutes` (default `0`: always reuse one chat session per QQ chat; a positive value starts a new session after that many idle minutes), and optional `miyu-qbot.allowed` allowlist. The gateway starts automatically when credentials arrive via `extension.config`. Logs: `~/.miyu/var/log/miyu-qbot/stderr`.
 
 By default, groups only deliver `@bot` messages (`GROUP_AT_MESSAGE_CREATE`). Full group messages require enabling "receive all messages" on the platform and group owner authorization.
 
