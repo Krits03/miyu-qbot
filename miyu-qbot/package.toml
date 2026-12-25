@@ -1,6 +1,6 @@
 [package]
 protocol = [1, 1]
-version = "1.2.7"
+version = "1.2.8"
 name = { en = "QQ Official Bot Integration", zh = "QQ 官方机器人接入" }
 summary = { en = "Connect Miyu to QQ official bots via API v2, with plugins.", zh = "通过 QQ 开放平台官方机器人 API v2 把 Miyu 接入 QQ 单聊、群聊与频道，支持插件开发。" }
 author = "Krits03"
@@ -24,6 +24,7 @@ args = ["check"]
 [connection]
 platform = "qbot"
 sessions = { en = "QQ Bot", zh = "QQ 官方机器人" }
+owner = "qbot:owner"
 
 [settings.app_id]
 type = "text"
@@ -57,7 +58,7 @@ type = "bool"
 default = false
 applies = "restart"
 name = { en = "Miyu session sandbox", zh = "Miyu 会话沙盒" }
-description = { en = "Keep venue sessions sandboxed; turn off to let the AI run with full session permissions.", zh = "是否让场所会话保持沙盒；关闭后 AI 按会话权限级别运行。" }
+description = { en = "Keep venue sessions sandboxed; turn off to let the AI run with full session permissions and let QQ sessions be managed/deleted from Miyu; when on, QQ sessions stay read-only in Miyu.", zh = "是否让场所会话保持沙盒；关闭后 AI 按会话权限级别运行，并且可在 Miyu 里像本机会话一样管理/删除 QQ 会话；开启时 QQ 会话在 Miyu 里只读、不能手动删除。" }
 
 [settings.session_idle_minutes]
 type = "int"

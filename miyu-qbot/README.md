@@ -158,6 +158,15 @@ Miyu 核心的场所消息本身支持引用字段（`venue.reply_to` / `venue.q
 - **引用索引簿**：按 QQ 场所保存最近 500 条 `消息编号 → REFIDX` 映射，持久化在 `$MIYU_STATE_DIR/quotes.json`，重启后仍可引用旧消息。
 - **与其他插件隔离**：工具统一 `qbot_` 前缀（官方 im 插件是 `qq_` / `tg_` 等），平台前缀 `qbot:` 不同，状态文件位于本包自己的 `var/lib/miyu-qbot/`、设置键为 `miyu-qbot.*`，与官方 `im` 及其他插件互不冲突；引用的读写只作用于 `qbot:` 场所会话。
 
+## 删除 QQ 会话 / 会话延续机制
+
+- 清单声明了 `[connection] owner = "qbot:owner"`，当 `miyu-qbot.sandbox = false`（默认）时，QQ 群聊 / 私聊的场所会话沙盒开关是关闭的，在 Miyu 的会话列表里会带 `operable: true`，可以像本机会话一样**手动删除**（进入回收站保留 7 天，可在回收站恢复）。
+- 桥接在每条 QQ 消息进来时都会先调用 `venue.session` 检查之前的会话是否仍存在：
+  - 存在 → 继续在原来的会话里聊天；
+  - 已被手动删除 → 核心为这个场所新建会话，桥清理旧会话映射/回复上下文/订阅，自动订阅并切换到新会话，本条消息发送到新会话。
+- 如果 `venue.session` 临时失败，会退回使用本地缓存会话；`session.send` 遇到 `session_not_found` 时也仍会重建会话并重发一次。
+- 若把 `miyu-qbot.sandbox` 设为 `true`（沙盒开关开启），QQ 会话在 Miyu 里保持只读，按 Miyu 核心规则人不能删除它。
+
 ## Markdown 消息
 
 QQ 官方机器人 API v2 已对单聊 / 群聊开放原生 Markdown（无需模板）。桥接层在发送 AI 回复（以及 `qbot_send` / 插件回复等文本消息）时：

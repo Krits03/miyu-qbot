@@ -64,6 +64,15 @@ Miyu venue messages support quote fields (`venue.reply_to` / `venue.quoted`). Th
 - **Quote index**: last 500 `message id → REFIDX` mappings per QQ venue, persisted in `$MIYU_STATE_DIR/quotes.json` and reloaded across restarts.
 - **Plugin isolation**: tools use the `qbot_` prefix (the official `im` package uses `qq_` / `tg_`), venues use the `qbot:` platform prefix, state lives in this package's own `var/lib/miyu-qbot/` directory and settings use `miyu-qbot.*`, so it does not conflict with the official `im` package or other plugins; quote handling only touches `qbot:` venue sessions.
 
+## Deleting QQ sessions / continuing conversations
+
+- The manifest declares `[connection] owner = "qbot:owner"`; with `miyu-qbot.sandbox = false` (default) the sandbox switch of QQ group/private venue sessions is off, so they appear with `operable: true` in Miyu and can be **deleted manually** like local sessions (moved to trash for 7 days, restorable).
+- On every incoming QQ message the bridge first calls `venue.session` to check whether the previous session still exists:
+  - exists -> continue in the same session;
+  - deleted manually -> the core creates a new session for the venue; the bridge clears the old mapping/reply context/subscription, subscribes to the new one and sends the message there.
+- If `venue.session` temporarily fails, the cached session is used; `session.send` still recreates and retries once on `session_not_found`.
+- With `miyu-qbot.sandbox = true` (sandbox switch on), QQ sessions stay read-only in Miyu and cannot be deleted by the human, per Miyu core rules.
+
 ## Markdown messages
 
 QQ official bot API v2 supports native Markdown in private chats and groups (no template required). When sending AI replies (and `qbot_send` / plugin replies):

@@ -637,15 +637,15 @@ class Bridge:
     def ensure_session(self, venue, kind, peer, fresh=False):
         """Return the Miyu chat session for a QQ venue, creating it on first contact.
 
-        One Miyu session per QQ group / private chat. `venue.session` returns
-        the venue's existing main session or creates a new one; the mapping is
-        kept for the bridge's lifetime and recovered from `venue.sessions` on
-        restart. Pass `fresh=True` to force a new session (used when the old
-        one is unreadable).
+        One Miyu session per QQ group / private chat. Every message checks
+        with the core (`venue.session`): an existing session is reused, while
+        a session deleted by a human head is replaced by a new one. The
+        mapping is also recovered from `venue.sessions` on restart. Pass
+        `fresh=True` to force a new session (used for idle resets or when the
+        old one is unreadable).
         """
         with self._lock:
-            if not fresh and venue in self._sessions:
-                return self._sessions[venue]
+            cached = self._sessions.get(venue)
         params = {"venue": venue, "kind": kind}
         if kind == "private":
             params["peer"] = peer
@@ -658,16 +658,20 @@ class Bridge:
             result = self._core("venue.session", params) or {}
         except Exception as error:
             self.log("venue.session failed for {}: {}".format(venue, error))
-            return None
+            # The core is unreachable/refused: keep using the cached session
+            # if there is one, otherwise the message cannot be delivered.
+            return cached
         session = result.get("session")
         if session:
+            if cached and cached != session:
+                self._forget_session(venue, cached)
             with self._lock:
                 self._sessions[venue] = session
                 self._by_session[session] = venue
-            if result.get("created"):
+            if result.get("created") or (cached and cached != session):
                 self.log("new Miyu chat session {} for venue {}".format(session, venue))
             self._subscribe(session)
-        return session
+        return session or cached
 
     def _forget_session(self, venue, session):
         """Drop cached venue->session mapping (e.g. after the session was deleted)."""
@@ -886,7 +890,7 @@ class Bridge:
 
     def _open_attachment(self, url):
         """Open a QQ attachment URL (signed; falls back to bot auth on 401/403)."""
-        headers = {"User-Agent": "miyu-qbot/1.2.7"}
+        headers = {"User-Agent": "miyu-qbot/1.2.8"}
         tried_auth = False
         while True:
             request = urllib.request.Request(url, headers=headers)
@@ -1330,7 +1334,7 @@ class Bridge:
         if cached:
             return cached
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": "miyu-qbot/1.2.7"})
+            request = urllib.request.Request(url, headers={"User-Agent": "miyu-qbot/1.2.8"})
             with urllib.request.urlopen(request, timeout=5) as response:
                 data = response.read(262144)
         except Exception as error:
