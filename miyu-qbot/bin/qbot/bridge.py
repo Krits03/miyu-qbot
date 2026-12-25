@@ -47,7 +47,17 @@ MARKDOWN_HINTS = [
     re.compile(r"<https?://[^>\s]+>"),
     re.compile(r"(?m)^\s{0,3}(?:\*\s*){3,}$"),
     re.compile(r"(?m)^\s*\|.*\|\s*$"),
+    re.compile(r"(?m)^\s*(?:[-*+]\s+)?\[[ xX]\]\s+\S"),
 ]
+TASK_ITEM_RE = re.compile(r"(?m)^(\s*(?:[-*+]\s+)?)\[([ xX])\]\s+")
+
+
+def normalize_qq_markdown(text):
+    """QQ's markdown does not render GFM task checkboxes: replace with Unicode boxes."""
+    def repl(match):
+        box = "\u2611" if match.group(2).lower() == "x" else "\u2610"
+        return match.group(1) + box + " "
+    return TASK_ITEM_RE.sub(repl, str(text or ""))
 
 
 def looks_like_markdown(text):
@@ -751,7 +761,7 @@ class Bridge:
 
     def _open_attachment(self, url):
         """Open a QQ attachment URL (signed; falls back to bot auth on 401/403)."""
-        headers = {"User-Agent": "miyu-qbot/1.2.3"}
+        headers = {"User-Agent": "miyu-qbot/1.2.4"}
         tried_auth = False
         while True:
             request = urllib.request.Request(url, headers=headers)
@@ -1212,7 +1222,7 @@ class Bridge:
             return []
         use_markdown = kind in ("group", "private") and self.markdown_enabled(text)
         if use_markdown:
-            chunks = split_markdown(text, MAX_CHUNK)
+            chunks = split_markdown(normalize_qq_markdown(text), MAX_CHUNK)
         else:
             chunks = [text[i:i + MAX_CHUNK] for i in range(0, len(text), MAX_CHUNK)]
         results = []

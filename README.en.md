@@ -74,6 +74,7 @@ QQ official bot API v2 supports native Markdown in private chats and groups (no 
 - If QQ rejects a Markdown message (permissions/format), the same content is automatically resent as plain text and a line is written to the log.
 - Quote replies (`message_reference`) can be combined with Markdown.
 - Formats documented by QQ (private/group): headings, bold/italic/strikethrough/`__underline bold__`, links `[text](url)` and `<url>`, images `![alt #Wpx #Hpx](url)` (public URL or `qqbot-media://`), ordered/unordered/nested lists, blockquotes, horizontal rules, multi-line; channel Markdown still requires an invitation, so channels stay plain text here. Code blocks, inline code and tables are not listed by QQ's docs; the bridge still detects and tries Markdown for them and the final rendering depends on the QQ client.
+- **Task lists**: QQ does not render GFM `[ ]` / `[x]` checkboxes, so before sending native Markdown they are converted at line start (including `- ` list prefixes) to `☐` / `☑` (inline `[x]` in normal text is left untouched).
 
 ## Plugins
 
