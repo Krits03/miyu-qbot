@@ -30,6 +30,72 @@ MAX_REPLY_SEQ = 5
 SHOWN_MAX_BYTES = 20 * 1024 * 1024
 LARGE_ATTACHMENT_LIMIT = 200 * 1024 * 1024
 CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+MARKDOWN_HINTS = [
+    re.compile(r"```"),
+    re.compile(r"`[^`\n]+`"),
+    re.compile(r"(?m)^\s{0,3}#{1,6}\s+\S"),
+    re.compile(r"\*\*\*[^*\n]+\*\*\*"),
+    re.compile(r"\*\*[^*\n]+\*\*"),
+    re.compile(r"__[^_\n]+__"),
+    re.compile(r"\*[^*\n]+\*"),
+    re.compile(r"(?<![A-Za-z0-9])_[^_\n]+_(?![A-Za-z0-9])"),
+    re.compile(r"~~[^~\n]+~~"),
+    re.compile(r"(?m)^\s{0,3}[-*+]\s+\S"),
+    re.compile(r"(?m)^\s{0,3}\d+[.)]\s+\S"),
+    re.compile(r"(?m)^\s{0,3}>\s?\S"),
+    re.compile(r"\[[^\]\n]+\]\(https?://[^)\s]+\)"),
+    re.compile(r"<https?://[^>\s]+>"),
+    re.compile(r"(?m)^\s{0,3}(?:\*\s*){3,}$"),
+    re.compile(r"(?m)^\s*\|.*\|\s*$"),
+]
+
+
+def looks_like_markdown(text):
+    """Heuristic: does this reply use markdown syntax worth native rendering?"""
+    value = str(text or "")
+    return any(pattern.search(value) for pattern in MARKDOWN_HINTS)
+
+
+def split_markdown(text, limit=MAX_CHUNK):
+    """Split markdown text into <= limit chunks, keeping code fences balanced."""
+    text = str(text or "")
+    if len(text) <= limit:
+        return [text]
+    chunks, current, current_len = [], [], 0
+    in_fence = False
+    fence_open = "```"
+    for raw_line in text.splitlines(keepends=True):
+        line = raw_line if raw_line.endswith("\n") else raw_line + "\n"
+        stripped = line.strip()
+        is_fence = stripped.startswith("```")
+        closing = in_fence and stripped == "```"
+        pieces = [line[i:i + limit] for i in range(0, len(line), limit)] or [line]
+        for piece in pieces:
+            if current_len + len(piece) > limit and current:
+                if in_fence and not closing:
+                    current.append("```\n")
+                    chunks.append("".join(current).rstrip("\n"))
+                    current = [fence_open + "\n"]
+                    current_len = len(current[0])
+                else:
+                    chunks.append("".join(current).rstrip("\n"))
+                    current, current_len = [], 0
+                    if closing:
+                        in_fence = False
+                        fence_open = "```"
+            current.append(piece)
+            current_len += len(piece)
+        if is_fence and not closing:
+            in_fence = True
+            fence_open = stripped.split()[0] if stripped else "```"
+        elif closing:
+            in_fence = False
+            fence_open = "```"
+    if in_fence and current:
+        current.append("```\n")
+    if current:
+        chunks.append("".join(current).rstrip("\n"))
+    return [chunk for chunk in chunks if chunk.strip()] or [text[:limit]]
 MEDIA_EXT = {
     "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp",
     "audio/mpeg": ".mp3", "audio/wav": ".wav", "audio/ogg": ".ogg", "audio/silk": ".silk",
@@ -685,7 +751,7 @@ class Bridge:
 
     def _open_attachment(self, url):
         """Open a QQ attachment URL (signed; falls back to bot auth on 401/403)."""
-        headers = {"User-Agent": "miyu-qbot/1.2.2"}
+        headers = {"User-Agent": "miyu-qbot/1.2.3"}
         tried_auth = False
         while True:
             request = urllib.request.Request(url, headers=headers)
@@ -1113,30 +1179,61 @@ class Bridge:
             raise ValueError("bad venue: " + str(venue))
         return self._send_chunked(kind, target, text, msg_id=msg_id, msg_seq=msg_seq, **kwargs)
 
+    def markdown_enabled(self, text):
+        """Whether to try native QQ markdown (msg_type=2) for this text."""
+        mode = str(self.setting("markdown", "auto") or "auto").strip().lower()
+        if mode == "always":
+            return True
+        if mode == "off":
+            return False
+        return looks_like_markdown(text)
+
+    def _send_one(self, kind, target, chunk, msg_id, seq, is_wakeup, reference, markdown):
+        if kind == "channel":
+            return self.api.send_channel(target, chunk, msg_id=msg_id)
+        if markdown:
+            if kind == "group":
+                return self.api.send_group(target, "", msg_id=msg_id, msg_seq=seq if msg_id else None,
+                                           msg_type=2, markdown={"content": chunk},
+                                           message_reference=reference)
+            return self.api.send_user(target, "", msg_id=msg_id, msg_seq=seq if msg_id else None,
+                                      msg_type=2, markdown={"content": chunk}, is_wakeup=is_wakeup,
+                                      message_reference=reference)
+        if kind == "group":
+            return self.api.send_group(target, chunk, msg_id=msg_id, msg_seq=seq if msg_id else None,
+                                       message_reference=reference)
+        return self.api.send_user(target, chunk, msg_id=msg_id, msg_seq=seq if msg_id else None,
+                                  is_wakeup=is_wakeup, message_reference=reference)
+
     def _send_chunked(self, kind, target, text, msg_id=None, msg_seq=None, is_wakeup=False,
                       message_reference=None):
         text = str(text or "")
         if not text.strip():
             return []
-        chunks = [text[i:i + MAX_CHUNK] for i in range(0, len(text), MAX_CHUNK)]
+        use_markdown = kind in ("group", "private") and self.markdown_enabled(text)
+        if use_markdown:
+            chunks = split_markdown(text, MAX_CHUNK)
+        else:
+            chunks = [text[i:i + MAX_CHUNK] for i in range(0, len(text), MAX_CHUNK)]
         results = []
         seq = msg_seq or 1
         reference = message_reference
         for chunk in chunks:
-            try:
-                if kind == "group":
-                    result = self.api.send_group(target, chunk, msg_id=msg_id, msg_seq=seq if msg_id else None,
-                                                 message_reference=reference)
-                elif kind == "channel":
-                    result = self.api.send_channel(target, chunk, msg_id=msg_id)
-                else:
-                    result = self.api.send_user(target, chunk, msg_id=msg_id,
-                                                msg_seq=seq if msg_id else None, is_wakeup=is_wakeup,
-                                                message_reference=reference)
-                results.append(result)
-            except ApiError as error:
-                self.log("send to {}:{} failed: {}".format(kind, target, error))
-                break
+            result = None
+            if use_markdown:
+                try:
+                    result = self._send_one(kind, target, chunk, msg_id, seq, is_wakeup, reference, True)
+                except ApiError as error:
+                    self.log("markdown send to {}:{} failed ({}), falling back to plain text".format(
+                        kind, target, error))
+                    result = None
+            if result is None:
+                try:
+                    result = self._send_one(kind, target, chunk, msg_id, seq, is_wakeup, reference, False)
+                except ApiError as error:
+                    self.log("send to {}:{} failed: {}".format(kind, target, error))
+                    break
+            results.append(result)
             reference = None
             seq += 1
         return results

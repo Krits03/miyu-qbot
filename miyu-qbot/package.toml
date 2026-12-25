@@ -1,6 +1,6 @@
 [package]
 protocol = [1, 1]
-version = "1.2.2"
+version = "1.2.3"
 name = { en = "QQ Official Bot Integration", zh = "QQ 官方机器人接入" }
 summary = { en = "Connect Miyu to QQ official bots via API v2, with plugins.", zh = "通过 QQ 开放平台官方机器人 API v2 把 Miyu 接入 QQ 单聊、群聊与频道，支持插件开发。" }
 author = "Krits03"
@@ -67,6 +67,14 @@ default = 0
 applies = "now"
 name = { en = "New session idle timeout (minutes)", zh = "新会话空闲时间（分钟）" }
 description = { en = "Minutes without a new message from the same QQ group/private chat before the next message starts a new Miyu chat session; 0 (default) always keeps using the same session.", zh = "同一个 QQ 群/私聊超过多少分钟没有新消息时，下一条消息会新建一个 Miyu 聊天会话；0 表示始终沿用同一个会话（默认）。" }
+
+[settings.markdown]
+type = "option"
+choices = ["auto", "always", "off"]
+default = "auto"
+applies = "now"
+name = { en = "Markdown messages", zh = "Markdown 消息" }
+description = { en = "Send replies as native QQ Markdown (msg_type=2): auto detects markdown syntax, always forces it, off uses plain text (fallback to plain text if QQ rejects markdown).", zh = "是否用 QQ 原生 Markdown（msg_type=2）发送回复：auto 自动识别 Markdown 语法，always 强制使用，off 只用纯文本；平台拒绝时自动回退纯文本。" }
 
 [settings.allowed]
 type = "text"

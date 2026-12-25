@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 PROD_API = "https://api.bot.qq.com"
 SANDBOX_API = "https://sandbox.api.sgroup.qq.com"
@@ -18,25 +19,78 @@ TOKEN_URL = "https://api.bot.qq.com/app/getAppAccessToken"
 
 DIRECT_LIMIT = 5 * 1024 * 1024   # binary direct upload <= 5 MiB
 MD5_10M_BYTES = 10002432         # prefix used for instant-upload detection
+# QQ rich-media rules: formats and soft limits per file_type (1 image, 2 video,
+# 3 voice, 4 file). Above a soft limit QQ downgrades the upload to a file (4);
+# above the 200 MB hard limit the request fails.
+IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+VOICE_EXTS = (".silk", ".mp3", ".wav", ".ogg")
+IMAGE_MIMES = ("image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp",
+               "image/bmp", "image/x-ms-bmp")
+VOICE_MIMES = ("audio/silk", "audio/x-silk", "audio/mpeg", "audio/mp3", "audio/wav",
+               "audio/x-wav", "audio/wave", "audio/ogg")
+SOFT_LIMITS = {1: 20 * 1024 * 1024, 2: 30 * 1024 * 1024, 3: 20 * 1024 * 1024}
+HARD_LIMIT = 200 * 1024 * 1024
 
 
 def detect_file_type(name, content_type=None):
-    """Guess QQ file_type (1=image, 2=video, 3=voice, 4=file) from name or MIME."""
+    """Guess QQ file_type (1=image, 2=video, 3=voice, 4=file) from name or MIME.
+
+    QQ only treats mp4 as video and silk/mp3/wav/ogg as voice; other formats
+    (mov, flac, svg, ...) fall back to the generic file type (4).
+    """
     ext = os.path.splitext(str(name or ""))[1].lower()
-    if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"):
+    if ext in IMAGE_EXTS:
         return 1
     if ext == ".mp4":
         return 2
-    if ext in (".silk", ".mp3", ".wav", ".flac", ".ogg"):
+    if ext in VOICE_EXTS:
         return 3
-    mime = str(content_type or "").lower()
-    if mime.startswith("image/"):
+    mime = str(content_type or "").strip().lower()
+    if mime in IMAGE_MIMES:
         return 1
-    if mime.startswith("video/"):
+    if mime == "video/mp4":
         return 2
-    if mime.startswith("audio/"):
+    if mime in VOICE_MIMES:
         return 3
     return 4
+
+
+def fit_file_type(file_type, size=None):
+    """Apply QQ soft/hard limits: downgrade oversized media to file, reject > 200 MB."""
+    if file_type not in (1, 2, 3, 4):
+        file_type = 4
+    if size is not None:
+        if size > HARD_LIMIT:
+            raise ApiError(850032, "file exceeds the 200 MB rich-media hard limit")
+        limit = SOFT_LIMITS.get(file_type)
+        if limit is not None and size > limit:
+            return 4
+    return file_type
+
+
+# Chunked upload retry defaults from QQ's `upload_config` (upload_prepare reply).
+UPLOAD_CONCURRENCY_DEFAULT = 1
+UPLOAD_CONCURRENCY_MAX = 8
+RETRY_TIMEOUT_DEFAULT = 300.0
+RETRY_DELAY_DEFAULT = 1.0
+# Errors worth retrying: network/refresh failures, upload timeouts, QQ-side
+# 5xx, or the generic "file upload failed, please retry" business codes.
+RETRYABLE_CODES = {12002, 100001, 850027, 40093001}
+NON_RETRYABLE_CODES = {10000, 850018, 850019, 850031, 850032, 40093002}
+
+
+def is_retryable_error(error):
+    """Whether an upload error is transient enough to retry."""
+    if isinstance(error, ApiError):
+        code = error.code
+        if code in NON_RETRYABLE_CODES:
+            return False
+        if code in RETRYABLE_CODES:
+            return True
+        if isinstance(code, int):
+            return code >= 500 or code in (408, 429) or 50000000 <= code < 60000000
+        return False
+    return isinstance(error, (OSError, TimeoutError))
 
 
 def file_hashes(data):
@@ -254,54 +308,127 @@ class QQApi:
             raw = bytes(data)
         if len(raw) > DIRECT_LIMIT:
             raise ApiError(850031, "binary direct upload exceeds 5 MiB; use chunked upload")
+        resolved = file_type if file_type is not None else detect_file_type(file_name)
         body = {
-            "file_type": file_type if file_type is not None else detect_file_type(file_name),
+            "file_type": fit_file_type(resolved, len(raw)),
             "file_name": file_name,
             "file_data": base64.b64encode(raw).decode("ascii"),
             "srv_send_msg": srv_send_msg,
         }
         return self.upload_files(kind, target, body)
 
+    def _with_retry(self, action, description, retry_timeout=RETRY_TIMEOUT_DEFAULT,
+                    retry_delay=RETRY_DELAY_DEFAULT, max_attempts=100):
+        """Run `action`, retrying transient failures until retry_timeout elapses."""
+        deadline = time.monotonic() + max(0.0, float(retry_timeout or 0))
+        delay = max(0.05, float(retry_delay or 0))
+        attempts = 0
+        while True:
+            attempts += 1
+            try:
+                return action()
+            except Exception as error:
+                if not is_retryable_error(error) or attempts >= max_attempts:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                self.log("retry {} (attempt {}, {})".format(description, attempts, error))
+                time.sleep(min(delay, remaining))
+
     def upload_chunked(self, kind, target, data, file_name, file_type=None, timeout=None):
-        """Full chunked upload: prepare -> PUT parts -> part_finish -> merge."""
+        """Full chunked upload: prepare -> PUT parts (concurrent per upload_config) -> part_finish -> merge."""
         if isinstance(data, str):
             raw = base64.b64decode(data)
         else:
             raw = bytes(data)
         _, prepare_path, finish_path = self._media_paths(kind, target)
+        resolved = fit_file_type(
+            file_type if file_type is not None else detect_file_type(file_name), len(raw))
         md5, sha1, md5_10m = file_hashes(raw)
-        prepared = self.call("POST", prepare_path, {
-            "file_type": file_type if file_type is not None else detect_file_type(file_name),
-            "file_name": file_name,
-            "file_size": str(len(raw)),
-            "md5": md5,
-            "sha1": sha1,
-            "md5_10m": md5_10m,
-        }) or {}
+        prepared = self._with_retry(
+            lambda: self.call("POST", prepare_path, {
+                "file_type": resolved,
+                "file_name": file_name,
+                "file_size": str(len(raw)),
+                "md5": md5,
+                "sha1": sha1,
+                "md5_10m": md5_10m,
+            }) or {},
+            "upload prepare {}".format(file_name),
+        ) or {}
         upload_id = prepared.get("upload_id")
         parts = sorted(prepared.get("parts") or [], key=lambda p: int(p.get("index", 0)))
         if not upload_id:
             raise ApiError(40093001, "upload_prepare returned no upload_id")
+        config = prepared.get("upload_config") if isinstance(prepared.get("upload_config"), dict) else {}
+        try:
+            concurrency = int(config.get("concurrency") or UPLOAD_CONCURRENCY_DEFAULT)
+        except (TypeError, ValueError):
+            concurrency = UPLOAD_CONCURRENCY_DEFAULT
+        concurrency = max(1, min(concurrency, UPLOAD_CONCURRENCY_MAX))
+        try:
+            retry_timeout = float(config["retry_timeout"]) if config.get("retry_timeout") is not None else RETRY_TIMEOUT_DEFAULT
+        except (TypeError, ValueError):
+            retry_timeout = RETRY_TIMEOUT_DEFAULT
+        try:
+            retry_delay = float(config["retry_delay"]) if config.get("retry_delay") is not None else RETRY_DELAY_DEFAULT
+        except (TypeError, ValueError):
+            retry_delay = RETRY_DELAY_DEFAULT
+        part_timeout = max(float(timeout or 0), float(self.timeout or 0), 30.0)
         default_size = int(prepared.get("block_size") or 5 * 1024 * 1024)
+        jobs = []
         offset = 0
         for part in parts:
             index = int(part.get("index", 0))
             size = int(part.get("block_size") or default_size)
             chunk = raw[offset:offset + size]
             offset += size
-            self._put_presigned(part["presigned_url"], chunk, timeout=timeout)
-            self.call("POST", finish_path, {
+            jobs.append((index, chunk, part["presigned_url"]))
+
+        def upload_part(job):
+            index, chunk, presigned_url = job
+            part_md5 = hashlib.md5(chunk).hexdigest()
+            self._with_retry(
+                lambda: self._put_presigned(presigned_url, chunk, timeout=part_timeout),
+                "part {} upload".format(index), retry_timeout, retry_delay)
+            self._with_retry(
+                lambda: self.call("POST", finish_path, {
+                    "upload_id": upload_id,
+                    "part_index": index,
+                    "block_size": str(len(chunk)),
+                    "md5": part_md5,
+                }),
+                "part {} finish".format(index), retry_timeout, retry_delay)
+            return index
+
+        if concurrency == 1 or len(jobs) <= 1:
+            for job in jobs:
+                upload_part(job)
+        else:
+            pool = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="qbot-upload")
+            failed = False
+            futures = []
+            try:
+                futures = [pool.submit(upload_part, job) for job in jobs]
+                for future in as_completed(futures):
+                    future.result()
+            except Exception:
+                failed = True
+                raise
+            finally:
+                if failed:
+                    for future in futures:
+                        future.cancel()
+                pool.shutdown(wait=not failed, cancel_futures=True)
+        return self._with_retry(
+            lambda: self.upload_files(kind, target, {
+                "file_type": resolved,
+                "file_name": file_name,
                 "upload_id": upload_id,
-                "part_index": index,
-                "block_size": str(len(chunk)),
-                "md5": hashlib.md5(chunk).hexdigest(),
-            })
-        return self.upload_files(kind, target, {
-            "file_type": file_type if file_type is not None else detect_file_type(file_name),
-            "file_name": file_name,
-            "upload_id": upload_id,
-            "srv_send_msg": False,
-        })
+                "srv_send_msg": False,
+            }),
+            "upload merge {}".format(file_name), retry_timeout, retry_delay)
 
     def send_media(self, kind, target, file_info, msg_id=None, msg_seq=None,
                    is_wakeup=False, message_reference=None):
@@ -339,6 +466,7 @@ class QQApi:
             raw = bytes(data)
         file_name = file_name or "file"
         guessed = file_type if file_type is not None else detect_file_type(file_name)
+        guessed = fit_file_type(guessed, len(raw))
         if (force_chunked or len(raw) > DIRECT_LIMIT) and not srv_send_msg:
             return self.upload_chunked(kind, target, raw, file_name, guessed)
         return self.upload_data(kind, target, raw, file_name, guessed, srv_send_msg)

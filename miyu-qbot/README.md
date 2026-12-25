@@ -34,6 +34,7 @@ miyu pkg install ./miyu-qbot     # 批准 act_for_external / sessions.drive / ev
 | `miyu-qbot.intents` | 网关事件订阅位掩码，默认 `1107296259`（`GUILDS \| GUILD_MEMBERS \| GROUP_AND_C2C_EVENT \| PUBLIC_GUILD_MESSAGES`） |
 | `miyu-qbot.sandbox` | 是否保持 Miyu 场所会话沙盒，默认 `false` |
 | `miyu-qbot.session_idle_minutes` | 同一 QQ 群 / 私聊空闲多少分钟后，下一条消息新建 Miyu 聊天会话；`0`（默认）表示始终沿用同一个会话，不新开 |
+| `miyu-qbot.markdown` | `auto`（默认，自动识别 Markdown 语法）/ `always`（全部用原生 Markdown）/ `off`（纯文本）；平台拒绝 Markdown 时自动回退纯文本 |
 | `miyu-qbot.allowed` | 可选，`group_openid` / `user_openid` 白名单，逗号分隔，留空不限制 |
 | `miyu-qbot.transport` | `websocket`（默认）或 `webhook` |
 | `miyu-qbot.webhook_host` | Webhook 监听地址，默认 `0.0.0.0` |
@@ -108,7 +109,25 @@ miyu-qbot.webhook_path = "/qbot/webhook"
 | `upload_media(kind, target, url=..., data=..., file_name=...)` | 统一入口，按大小自动选择直传或分片；`data` 可为原始字节、base64 或本地文件路径 |
 | `send_media(kind, target, file_info, msg_id, msg_seq)` | 以 `msg_type=7` 发送富媒体消息 |
 
-`kind` 为 `group` 或 `user`，`target` 为 `group_openid` / `user_openid`。单聊与群聊的上传接口相互隔离，不能跨场景使用 `file_info`。`file_type` 省略时按扩展名或 MIME 推断（1 图片 / 2 视频 / 3 语音 / 4 文件）；超过 5 MiB 自动走分片上传，`force_chunked=True` 可强制分片。
+`kind` 为 `group` 或 `user`，`target` 为 `group_openid` / `user_openid`。单聊与群聊的上传接口相互隔离，不能跨场景使用 `file_info`。`file_type` 省略时按扩展名或 MIME 推断（1 图片 / 2 视频 / 3 语音 / 4 文件）；超过 5 MiB 自动走分片上传，`force_chunked=True` 可强制分片。`file_info` 有 TTL，过期需重新上传；上传接口超时建议 ≥ 5 秒。
+
+对照 QQ 官方富媒体文档的类型与大小规则：
+
+| file_type | 类型 | QQ 支持的格式 | 软限制 | 硬限制 |
+|---|---|---|---|---|
+| 1 | 图片 | png / jpg / jpeg / gif / webp / bmp | 20 MB | 200 MB |
+| 2 | 视频 | mp4（mov/mkv 等按文件发送） | 30 MB | 200 MB |
+| 3 | 语音 | silk / mp3 / wav / ogg（flac 等按文件发送） | 20 MB | 200 MB |
+| 4 | 文件 | 任意格式 | 200 MB | 200 MB |
+
+本地数据上传超过软限制时自动降级为 `file_type=4` 文件发送，超过 200 MB 硬限制直接报错（`850032`）；URL 上传由平台按同一规则处理。
+
+**分片并发与重试**（按 `upload_prepare` 返回的 `upload_config`）：
+
+- `concurrency`（默认 1，上限保护 8）：分片 `PUT` 与 `upload_part_finish` 用线程池并发执行，每个分片按实际字节块与 MD5 提交；
+- `retry_timeout`（默认 300 秒）与 `retry_delay`（默认 1 秒）：`PUT`、`upload_part_finish` 以及预上传、合并阶段遇到**可重试错误**（网络错误 `12002`、token 网络失败 `100001`、超时/5xx、`850027`、`40093001`）时按 `retry_delay` 间隔重试，直到超过 `retry_timeout` 或达到次数保护；若某分片最终失败，就取消其余尚未开始的分片并抛出错误；
+- 参数/格式/超限/配额类错误（`850018`、`850019`、`850031`、`850032`、`40093002`、4xx 等）立即失败不重试；
+- 每次重试写运行日志（`retry part N upload (attempt …, error)`）；单分片 PUT 超时至少 30 秒。
 
 内置工具 `qbot_send_media` 示例（给 AI 或本地调用；在 QQ 群聊/私聊会话里 AI 可省略 `target`，默认发到当前会话）：
 
@@ -138,6 +157,17 @@ Miyu 核心的场所消息本身支持引用字段（`venue.reply_to` / `venue.q
 - **出站（AI 引用回复）**：提供 `qbot_quote {msg}` 工具（仅 QQ 群聊 / 私聊提供，语义同官方 `im` 插件的 `qq_quote`）——`msg` 为聊天记录里的平台消息编号 `[msg=…]`；调用后**下一条发出的消息**（文本或富媒体）带上 QQ `message_reference: {message_id: <REFIDX>}`，随后自动清除；`turn.ended` 时未使用的引用也会清除。群聊回复在没有显式 `qbot_quote` 时，会像官方 im 一样默认自动引用触发本轮的那条消息（每轮一次）；私聊默认不自动引用。机器人发出的消息编号与 `ext_info.ref_idx` 也会记入索引簿，所以 AI 既能引用用户消息，也能引用自己发过的消息。
 - **引用索引簿**：按 QQ 场所保存最近 500 条 `消息编号 → REFIDX` 映射，持久化在 `$MIYU_STATE_DIR/quotes.json`，重启后仍可引用旧消息。
 - **与其他插件隔离**：工具统一 `qbot_` 前缀（官方 im 插件是 `qq_` / `tg_` 等），平台前缀 `qbot:` 不同，状态文件位于本包自己的 `var/lib/miyu-qbot/`、设置键为 `miyu-qbot.*`，与官方 `im` 及其他插件互不冲突；引用的读写只作用于 `qbot:` 场所会话。
+
+## Markdown 消息
+
+QQ 官方机器人 API v2 已对单聊 / 群聊开放原生 Markdown（无需模板）。桥接层在发送 AI 回复（以及 `qbot_send` / 插件回复等文本消息）时：
+
+- 默认 `miyu-qbot.markdown = auto`：检测到回复里含 Markdown 语法（`**粗体**`、代码围栏、行内代码、标题、列表、引用、链接、表格等）时，以 `msg_type=2` + `markdown: {content}` 原生发送，由 QQ 客户端渲染；普通文本仍走 `msg_type=0`。
+- 设为 `always` 时所有回复都走原生 Markdown；设为 `off` 时只用纯文本。
+- 长回复按 `MAX_CHUNK` 分条，Markdown 模式下会保持代码围栏成对（拆条时自动闭合/重开围栏）。
+- 平台以错误拒绝 Markdown（例如权限/格式问题）时，同一条内容自动回退为纯文本重发，并写运行日志。
+- 引用回复（`message_reference`）与 Markdown 可同时携带。
+- 官方支持格式（单聊 / 群聊）：标题、加粗 / 斜体 / 删除线 / `__下划线加粗__`、链接 `[文字](url)` 与 `<url>`、图片 `![alt #宽px #高px](url)`（需公网 URL 或 `qqbot-media://` 素材）、有序 / 无序 / 嵌套列表、块引用、水平分割线、多行；频道场景官方仍要求内邀，所以本包频道仍按纯文本发送。官方文档未列出代码块、行内代码与表格语法，桥仍会识别并尝试发送 Markdown，实际渲染效果取决于 QQ 客户端。
 
 ## 插件开发
 
