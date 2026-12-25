@@ -63,6 +63,7 @@ HTML_PAIR_RES = [
 HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>\n]*>")
 FOOTNOTE_DEF_RE = re.compile(r"(?m)^\[\^([^\]\n]+)\]:\s*(.*)$")
 FOOTNOTE_REF_RE = re.compile(r"\[\^([^\]\n]+)\]")
+SUPERSCRIPT_DIGITS = str.maketrans("0123456789", "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079")
 MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
 IMAGE_SIZE_RE = re.compile(r"#\d+(?:\.\d+)?px\s*#\d+(?:\.\d+)?px")
 
@@ -136,7 +137,8 @@ def normalize_qq_markdown(text, image_sizer=None):
 
     - GFM task checkboxes -> Unicode boxes
     - inline HTML tags -> markdown equivalents or stripped
-    - footnotes -> plain [n] markers
+    - footnotes -> superscript number references and a blockquote footer
+      (QQ has no native footnote rendering)
     - markdown images -> add #Wpx #Hpx hints, or degrade to links when the
       image size cannot be probed
     """
@@ -151,8 +153,19 @@ def normalize_qq_markdown(text, image_sizer=None):
         return match.group(1) + box + " "
     value = TASK_ITEM_RE.sub(task_repl, value)
 
-    value = FOOTNOTE_DEF_RE.sub(lambda m: "[{}] {}".format(m.group(1), m.group(2)), value)
-    value = FOOTNOTE_REF_RE.sub(lambda m: "[{}]".format(m.group(1)), value)
+    def footnote_def(match):
+        label = match.group(1).strip()
+        content = match.group(2).strip()
+        return "> [{}]{}".format(label, (" " + content) if content else "")
+
+    def footnote_ref(match):
+        label = match.group(1).strip()
+        if label.isdigit():
+            return label.translate(SUPERSCRIPT_DIGITS)
+        return "[{}]".format(label)
+
+    value = FOOTNOTE_DEF_RE.sub(footnote_def, value)
+    value = FOOTNOTE_REF_RE.sub(footnote_ref, value)
 
     def image_repl(match):
         alt, url = match.group(1), match.group(2)
@@ -873,7 +886,7 @@ class Bridge:
 
     def _open_attachment(self, url):
         """Open a QQ attachment URL (signed; falls back to bot auth on 401/403)."""
-        headers = {"User-Agent": "miyu-qbot/1.2.6"}
+        headers = {"User-Agent": "miyu-qbot/1.2.7"}
         tried_auth = False
         while True:
             request = urllib.request.Request(url, headers=headers)
@@ -1317,7 +1330,7 @@ class Bridge:
         if cached:
             return cached
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": "miyu-qbot/1.2.6"})
+            request = urllib.request.Request(url, headers={"User-Agent": "miyu-qbot/1.2.7"})
             with urllib.request.urlopen(request, timeout=5) as response:
                 data = response.read(262144)
         except Exception as error:
