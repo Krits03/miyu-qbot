@@ -49,6 +49,7 @@ MARKDOWN_HINTS = [
     re.compile(r"(?m)^\s{0,3}(?:\*\s*){3,}$"),
     re.compile(r"(?m)^\s*\|.*\|\s*$"),
     re.compile(r"(?m)^\s*(?:[-*+]\s+)?\[[ xX]\]\s+\S"),
+    re.compile(r"\[\^[^\]\n]+\]"),
 ]
 TASK_ITEM_RE = re.compile(r"(?m)^(\s*(?:[-*+]\s+)?)\[([ xX])\]\s+")
 HTML_BR_RE = re.compile(r"<br\s*/?>", re.I)
@@ -872,7 +873,7 @@ class Bridge:
 
     def _open_attachment(self, url):
         """Open a QQ attachment URL (signed; falls back to bot auth on 401/403)."""
-        headers = {"User-Agent": "miyu-qbot/1.2.5"}
+        headers = {"User-Agent": "miyu-qbot/1.2.6"}
         tried_auth = False
         while True:
             request = urllib.request.Request(url, headers=headers)
@@ -1316,7 +1317,7 @@ class Bridge:
         if cached:
             return cached
         try:
-            request = urllib.request.Request(url, headers={"User-Agent": "miyu-qbot/1.2.5"})
+            request = urllib.request.Request(url, headers={"User-Agent": "miyu-qbot/1.2.6"})
             with urllib.request.urlopen(request, timeout=5) as response:
                 data = response.read(262144)
         except Exception as error:
