@@ -557,6 +557,12 @@ class Bridge:
                 "target": self._target(venue), "kind": kind, "to": [sender["id"]],
             }
         attachments, attached_urls, notes = self._fetch_attachments(raw, event, session, msg_id)
+        reply_to, quoted, quoted_items = self._inbound_quote(venue, raw)
+        if quoted_items:
+            quoted_attachments, _, quoted_notes = self._fetch_attachment_items(
+                quoted_items, session, msg_id)
+            attachments.extend(quoted_attachments)
+            notes.extend("引用消息中的{}".format(item) for item in quoted_notes)
         message_text = text
         if notes:
             note = "（附件说明：{}）".format("；".join(notes))
@@ -564,7 +570,6 @@ class Bridge:
         if not message_text and not attachments:
             message_text = "[{}]".format(event.lower())
         body = self._venue_body(event, raw, sender, message, attached_urls)
-        reply_to, quoted = self._inbound_quote(venue, raw)
         if reply_to:
             body["reply_to"] = reply_to
             if quoted:
@@ -680,7 +685,7 @@ class Bridge:
 
     def _open_attachment(self, url):
         """Open a QQ attachment URL (signed; falls back to bot auth on 401/403)."""
-        headers = {"User-Agent": "miyu-qbot/1.2.1"}
+        headers = {"User-Agent": "miyu-qbot/1.2.2"}
         tried_auth = False
         while True:
             request = urllib.request.Request(url, headers=headers)
@@ -803,7 +808,10 @@ class Bridge:
         return self._core("blob.close", {"upload": upload}, timeout=60.0) or {}
 
     def _fetch_attachments(self, raw, event, session=None, msg_id=""):
-        """Download QQ message attachments and store them as Miyu blobs.
+        return self._fetch_attachment_items(raw.get("attachments") or [], session, msg_id)
+
+    def _fetch_attachment_items(self, items, session=None, msg_id=""):
+        """Download QQ attachment items and store them as Miyu blobs.
 
         Attachments over 20 MiB and ones the core refuses to store as blobs
         are saved into the session workspace and mentioned by path, so the
@@ -814,7 +822,7 @@ class Bridge:
         `shown`), and notes for the ones that were not attached as blobs.
         """
         attachments, attached, notes = [], set(), []
-        for item in raw.get("attachments") or []:
+        for item in items or []:
             if not isinstance(item, dict):
                 continue
             content_type = str(item.get("content_type") or "")
@@ -1000,22 +1008,22 @@ class Bridge:
         return None
 
     def _inbound_quote(self, venue, raw):
-        """Return (reply_to, quoted) parsed from a QQ quote-reply message."""
+        """Return (reply_to, quoted, quoted_attachments) parsed from a QQ quote-reply message."""
         ext = self._scene_ext(raw)
         is_quote = raw.get("message_type") == 103 or bool(ext.get("ref_msg_idx"))
         if not is_quote:
-            return None, None
+            return None, None, []
         elements = [e for e in (raw.get("msg_elements") or []) if isinstance(e, dict)]
         ref = clean_words(ext.get("ref_msg_idx"), 128)
         element = next((e for e in elements if ref and e.get("msg_idx") == ref), elements[0] if elements else {})
         if not ref:
             ref = clean_words(element.get("msg_idx"), 128)
         if not ref:
-            return None, None
+            return None, None, []
         known = self._msg_id_for_ref(venue, ref)
         reply_to = platform_id(known or ref, 128)
         if not reply_to:
-            return None, None
+            return None, None, []
         author = element.get("author") if isinstance(element.get("author"), dict) else {}
         name = (clean_words(author.get("username"), 64)
                 or clean_words(author.get("member_openid"), 64)
@@ -1023,12 +1031,11 @@ class Bridge:
         if not name:
             entry = self._find_quote(venue, known or ref)
             name = (entry.get("name") if entry else None) or "QQ 用户"
+        quoted_items = [item for item in (element.get("attachments") or []) if isinstance(item, dict)]
         text = str(element.get("content") or "")
         if not text:
             kinds = []
-            for item in element.get("attachments") or []:
-                if not isinstance(item, dict):
-                    continue
+            for item in quoted_items:
                 ctype = str(item.get("content_type") or "").lower()
                 kinds.append("图片" if ctype.startswith("image")
                              else "语音" if ctype.startswith(("voice", "audio"))
@@ -1036,7 +1043,7 @@ class Bridge:
             text = "、".join("[" + kind + "]" for kind in kinds) or "[引用的消息]"
         if len(text) > 2000:
             text = text[:2000]
-        return reply_to, {"name": name, "text": text}
+        return reply_to, {"name": name, "text": text}, quoted_items
 
     def set_pending_quote(self, session, msg):
         """Set (validated in `session`'s QQ chat) that the next outgoing message quotes `msg`."""
@@ -1147,7 +1154,23 @@ class Bridge:
         now = time.time()
         use_msg_id = ctx.get("msg_id") and now - ctx["at"] <= 3600 and ctx["seq"] <= MAX_REPLY_SEQ
         pending = self._take_pending_quote(session)
-        reference = {"message_id": pending["ref"]} if pending else None
+        if pending:
+            reference = {"message_id": pending["ref"]}
+            with self._lock:
+                ctx["auto_quoted_turn"] = turn
+        elif kind == "group" and ctx.get("auto_quoted_turn") != turn:
+            # Like the official im bridge, group replies automatically quote
+            # the triggering message once per turn unless qbot_quote chose
+            # another message.
+            entry = self._find_quote(venue, ctx.get("msg_id"))
+            if entry:
+                reference = {"message_id": entry["ref"]}
+                with self._lock:
+                    ctx["auto_quoted_turn"] = turn
+            else:
+                reference = None
+        else:
+            reference = None
         results = self._send_chunked(
             kind, target, text,
             msg_id=ctx["msg_id"] if use_msg_id else None,

@@ -134,8 +134,8 @@ qbot_send_media(data="/abs/path/sticker.webp")   # QQ 会话内，默认发到�
 
 Miyu 核心的场所消息本身支持引用字段（`venue.reply_to` / `venue.quoted`），本包按 QQ 官方机器人 API v2 的引用机制实现双向支持：
 
-- **入站（用户引用某条消息）**：从事件 `message_scene.ext` 取 `msg_idx`（这条消息的引用索引）与 `ref_msg_idx`（被引用消息的索引），从 `msg_elements` 取被引用内容（发送者、正文、附件类型），写入 `session.send` 的 `venue.reply_to`（能匹配到已知平台消息编号时用编号，否则用引用索引）与 `venue.quoted {name, text}`；该消息自己的 `msg_idx` 也会记入引用索引簿，供之后被引用。
-- **出站（AI 引用回复）**：提供 `qbot_quote {msg}` 工具（仅 QQ 群聊 / 私聊提供，语义同官方 `im` 插件的 `qq_quote`）——`msg` 为聊天记录里的平台消息编号 `[msg=…]`；调用后**下一条发出的消息**（文本或富媒体）带上 QQ `message_reference: {message_id: <REFIDX>}`，随后自动清除；`turn.ended` 时未使用的引用也会清除。机器人发出的消息编号与 `ext_info.ref_idx` 也会记入索引簿，所以 AI 既能引用用户消息，也能引用自己发过的消息。
+- **入站（用户引用某条消息）**：从事件 `message_scene.ext` 取 `msg_idx`（这条消息的引用索引）与 `ref_msg_idx`（被引用消息的索引），从 `msg_elements` 取被引用内容（发送者、正文、附件类型），写入 `session.send` 的 `venue.reply_to`（能匹配到已知平台消息编号时用编号，否则用引用索引）与 `venue.quoted {name, text}`；**被引用消息里的图片 / 文件 / 语音 / 视频附件也会下载并按普通附件附加给 AI**（所以引用一张图问「查查」时 AI 能看到那张图）；该消息自己的 `msg_idx` 也会记入引用索引簿，供之后被引用。
+- **出站（AI 引用回复）**：提供 `qbot_quote {msg}` 工具（仅 QQ 群聊 / 私聊提供，语义同官方 `im` 插件的 `qq_quote`）——`msg` 为聊天记录里的平台消息编号 `[msg=…]`；调用后**下一条发出的消息**（文本或富媒体）带上 QQ `message_reference: {message_id: <REFIDX>}`，随后自动清除；`turn.ended` 时未使用的引用也会清除。群聊回复在没有显式 `qbot_quote` 时，会像官方 im 一样默认自动引用触发本轮的那条消息（每轮一次）；私聊默认不自动引用。机器人发出的消息编号与 `ext_info.ref_idx` 也会记入索引簿，所以 AI 既能引用用户消息，也能引用自己发过的消息。
 - **引用索引簿**：按 QQ 场所保存最近 500 条 `消息编号 → REFIDX` 映射，持久化在 `$MIYU_STATE_DIR/quotes.json`，重启后仍可引用旧消息。
 - **与其他插件隔离**：工具统一 `qbot_` 前缀（官方 im 插件是 `qq_` / `tg_` 等），平台前缀 `qbot:` 不同，状态文件位于本包自己的 `var/lib/miyu-qbot/`、设置键为 `miyu-qbot.*`，与官方 `im` 及其他插件互不冲突；引用的读写只作用于 `qbot:` 场所会话。
 
