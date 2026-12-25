@@ -6,6 +6,7 @@ import json
 import mimetypes
 import os
 import re
+import struct
 import tempfile
 import threading
 import time
@@ -50,14 +51,123 @@ MARKDOWN_HINTS = [
     re.compile(r"(?m)^\s*(?:[-*+]\s+)?\[[ xX]\]\s+\S"),
 ]
 TASK_ITEM_RE = re.compile(r"(?m)^(\s*(?:[-*+]\s+)?)\[([ xX])\]\s+")
+HTML_BR_RE = re.compile(r"<br\s*/?>", re.I)
+HTML_PAIR_RES = [
+    (re.compile(r"<u>(.*?)</u>", re.I | re.S), lambda m: "__" + m.group(1) + "__"),
+    (re.compile(r"<(?:b|strong)>(.*?)</(?:b|strong)>", re.I | re.S), lambda m: "**" + m.group(1) + "**"),
+    (re.compile(r"<(?:i|em)>(.*?)</(?:i|em)>", re.I | re.S), lambda m: "*" + m.group(1) + "*"),
+    (re.compile(r"<(?:s|del|strike)>(.*?)</(?:s|del|strike)>", re.I | re.S), lambda m: "~~" + m.group(1) + "~~"),
+    (re.compile(r"<(?:code|kbd)>(.*?)</(?:code|kbd)>", re.I | re.S), lambda m: "`" + m.group(1) + "`"),
+]
+HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>\n]*>")
+FOOTNOTE_DEF_RE = re.compile(r"(?m)^\[\^([^\]\n]+)\]:\s*(.*)$")
+FOOTNOTE_REF_RE = re.compile(r"\[\^([^\]\n]+)\]")
+MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\((https?://[^)\s]+)\)")
+IMAGE_SIZE_RE = re.compile(r"#\d+(?:\.\d+)?px\s*#\d+(?:\.\d+)?px")
 
 
-def normalize_qq_markdown(text):
-    """QQ's markdown does not render GFM task checkboxes: replace with Unicode boxes."""
-    def repl(match):
+def image_dimensions(data):
+    """Read pixel dimensions from PNG/GIF/JPEG/WebP/BMP header bytes."""
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+            return struct.unpack(">II", data[16:24])
+        if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+            return struct.unpack("<HH", data[6:10])
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            kind = data[12:16]
+            if kind == b"VP8X" and len(data) >= 30:
+                return (1 + int.from_bytes(data[24:27], "little"),
+                        1 + int.from_bytes(data[27:30], "little"))
+            if kind == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+                bits = int.from_bytes(data[21:25], "little")
+                return ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+            if kind == b"VP8 ":
+                index = data.find(b"\x9d\x01\x2a", 20, 40)
+                if index >= 0 and len(data) >= index + 7:
+                    width = int.from_bytes(data[index + 3:index + 5], "little") & 0x3FFF
+                    height = int.from_bytes(data[index + 5:index + 7], "little") & 0x3FFF
+                    return width, height
+        if data[:2] == b"\xff\xd8":
+            index = 2
+            while index + 9 < len(data):
+                if data[index] != 0xFF:
+                    index += 1
+                    continue
+                while index < len(data) and data[index] == 0xFF:
+                    index += 1
+                if index >= len(data):
+                    break
+                marker = data[index]
+                index += 1
+                if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                    continue
+                if index + 1 >= len(data):
+                    break
+                segment = int.from_bytes(data[index:index + 2], "big")
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    if index + 7 <= len(data):
+                        height = int.from_bytes(data[index + 3:index + 5], "big")
+                        width = int.from_bytes(data[index + 5:index + 7], "big")
+                        return width, height
+                if segment < 2:
+                    break
+                index += segment
+        if data[:2] == b"BM" and len(data) >= 26:
+            width = int.from_bytes(data[18:22], "little", signed=True)
+            height = abs(int.from_bytes(data[22:26], "little", signed=True))
+            if width > 0 and height > 0:
+                return width, height
+    except (IndexError, ValueError, struct.error):
+        pass
+    return None
+
+
+def _clean_html_tag(match):
+    tag = match.group(0)
+    lower = tag.lower()
+    if lower.startswith(("<http://", "<https://", "<@", "<qqbot-")):
+        return tag
+    return ""
+
+
+def normalize_qq_markdown(text, image_sizer=None):
+    """Convert markdown constructs QQ doesn't render into QQ-friendly equivalents.
+
+    - GFM task checkboxes -> Unicode boxes
+    - inline HTML tags -> markdown equivalents or stripped
+    - footnotes -> plain [n] markers
+    - markdown images -> add #Wpx #Hpx hints, or degrade to links when the
+      image size cannot be probed
+    """
+    value = str(text or "")
+    for pattern, repl in HTML_PAIR_RES:
+        value = pattern.sub(repl, value)
+    value = HTML_BR_RE.sub("\n", value)
+    value = HTML_TAG_RE.sub(_clean_html_tag, value)
+
+    def task_repl(match):
         box = "\u2611" if match.group(2).lower() == "x" else "\u2610"
         return match.group(1) + box + " "
-    return TASK_ITEM_RE.sub(repl, str(text or ""))
+    value = TASK_ITEM_RE.sub(task_repl, value)
+
+    value = FOOTNOTE_DEF_RE.sub(lambda m: "[{}] {}".format(m.group(1), m.group(2)), value)
+    value = FOOTNOTE_REF_RE.sub(lambda m: "[{}]".format(m.group(1)), value)
+
+    def image_repl(match):
+        alt, url = match.group(1), match.group(2)
+        if IMAGE_SIZE_RE.search(alt):
+            return match.group(0)
+        clean_alt = re.sub(r"#\d+(?:\.\d+)?px", "", alt).strip() or "图片"
+        size = None
+        if image_sizer is not None:
+            try:
+                size = image_sizer(url)
+            except Exception:
+                size = None
+        if size and len(size) == 2 and size[0] and size[1]:
+            return "![{} #{}px #{}px]({})".format(clean_alt, int(size[0]), int(size[1]), url)
+        return "[{}]({})".format(clean_alt, url)
+    return MD_IMAGE_RE.sub(image_repl, value)
 
 
 def looks_like_markdown(text):
@@ -224,6 +334,7 @@ class Bridge:
         self._last_message = {}    # venue -> time.monotonic() of the last message
         self._quotes = {}          # venue -> OrderedDict(msg_id -> {"ref", "name", "bot"})
         self._pending_quotes = {}  # session -> {"ref", "msg", "venue", "name", "at"}
+        self._image_sizes = {}     # markdown image URL -> (width, height)
         self._dedup = OrderedDict()
         self._disabled = False
         self._started = False
@@ -761,7 +872,7 @@ class Bridge:
 
     def _open_attachment(self, url):
         """Open a QQ attachment URL (signed; falls back to bot auth on 401/403)."""
-        headers = {"User-Agent": "miyu-qbot/1.2.4"}
+        headers = {"User-Agent": "miyu-qbot/1.2.5"}
         tried_auth = False
         while True:
             request = urllib.request.Request(url, headers=headers)
@@ -1198,6 +1309,28 @@ class Bridge:
             return False
         return looks_like_markdown(text)
 
+    def _image_url_size(self, url):
+        """Probe a markdown image URL's pixel size (for QQ's `#Wpx #Hpx` hint)."""
+        with self._lock:
+            cached = self._image_sizes.get(url)
+        if cached:
+            return cached
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "miyu-qbot/1.2.5"})
+            with urllib.request.urlopen(request, timeout=5) as response:
+                data = response.read(262144)
+        except Exception as error:
+            self.log("markdown image size probe failed for {}: {}".format(url, error))
+            return None
+        size = image_dimensions(data)
+        if size and size[0] and size[1]:
+            with self._lock:
+                if len(self._image_sizes) > 100:
+                    self._image_sizes.clear()
+                self._image_sizes[url] = size
+            return size
+        return None
+
     def _send_one(self, kind, target, chunk, msg_id, seq, is_wakeup, reference, markdown):
         if kind == "channel":
             return self.api.send_channel(target, chunk, msg_id=msg_id)
@@ -1222,7 +1355,7 @@ class Bridge:
             return []
         use_markdown = kind in ("group", "private") and self.markdown_enabled(text)
         if use_markdown:
-            chunks = split_markdown(normalize_qq_markdown(text), MAX_CHUNK)
+            chunks = split_markdown(normalize_qq_markdown(text, self._image_url_size), MAX_CHUNK)
         else:
             chunks = [text[i:i + MAX_CHUNK] for i in range(0, len(text), MAX_CHUNK)]
         results = []

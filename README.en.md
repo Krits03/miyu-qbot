@@ -75,6 +75,9 @@ QQ official bot API v2 supports native Markdown in private chats and groups (no 
 - Quote replies (`message_reference`) can be combined with Markdown.
 - Formats documented by QQ (private/group): headings, bold/italic/strikethrough/`__underline bold__`, links `[text](url)` and `<url>`, images `![alt #Wpx #Hpx](url)` (public URL or `qqbot-media://`), ordered/unordered/nested lists, blockquotes, horizontal rules, multi-line; channel Markdown still requires an invitation, so channels stay plain text here. Code blocks, inline code and tables are not listed by QQ's docs; the bridge still detects and tries Markdown for them and the final rendering depends on the QQ client.
 - **Task lists**: QQ does not render GFM `[ ]` / `[x]` checkboxes, so before sending native Markdown they are converted at line start (including `- ` list prefixes) to `☐` / `☑` (inline `[x]` in normal text is left untouched).
+- **Markdown images**: without `#Wpx #Hpx` QQ only shows `[alt]`; before sending, the bridge probes the image header (<= 256 KiB, 5 s timeout, cached) to parse PNG/GIF/JPEG/WebP/BMP dimensions and rewrites the image to `![alt #Wpx #Hpx](url)`. Existing size hints are kept; when probing fails it degrades to a clickable link `[alt](url)`.
+- **Inline HTML**: `<u>` -> `__underline__`, `<b>/<strong>` -> `**bold**`, `<i>/<em>` -> `*italic*`, `<s>/<del>/<strike>` -> `~~strike~~`, `<code>/<kbd>` -> inline code, `<br>` -> newline; other HTML tags are stripped (`<https://…>` autolinks and `<@…>` / `<qqbot-…>` are preserved).
+- **Footnotes**: `[^1]` -> `[1]` and definition lines `[^1]: content` -> `[1] content` (QQ does not render footnotes).
 
 ## Plugins
 
